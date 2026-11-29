@@ -42,9 +42,13 @@ export const mdxIslandConfigFacet = Facet.define<
   },
 });
 
-// Shared height cache & message listener so inline MDX iframes auto-size smoothly.
+// Shared height cache & message listener so inline MDX iframes auto-size smoothly
+// without causing CodeMirror viewport / scroll jumps.
 const islandHeights = new Map<string, number>();
-const islandIframes = new Map<string, HTMLIFrameElement>();
+const islandEntries = new Map<
+  string,
+  { iframe: HTMLIFrameElement; wrapper: HTMLElement; view: EditorView }
+>();
 let islandListenerAttached = false;
 
 function hashString(input: string): string {
@@ -72,11 +76,31 @@ function ensureIslandResizeListener() {
       data.height > 0
     ) {
       const clamped = Math.min(Math.max(Math.ceil(data.height) + 2, 24), 2200);
+      const prevCached = islandHeights.get(data.id);
       islandHeights.set(data.id, clamped);
-      const iframe = islandIframes.get(data.id);
-      if (iframe) {
-        iframe.style.height = `${clamped}px`;
+
+      const entry = islandEntries.get(data.id);
+      if (!entry) return;
+      const { iframe, view } = entry;
+      const prevHeight =
+        Number.parseFloat(iframe.style.height) ||
+        prevCached ||
+        iframe.getBoundingClientRect().height;
+      const delta = clamped - prevHeight;
+      if (Math.abs(delta) <= 1) return;
+
+      // If this island sits above the visible viewport, compensate scrollTop
+      // synchronously so expanding/shrinking never pushes the reader's view.
+      const scroller = view.scrollDOM;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const iframeRect = iframe.getBoundingClientRect();
+      const isAboveViewport = iframeRect.bottom <= scrollerRect.top + 4;
+
+      iframe.style.height = `${clamped}px`;
+      if (isAboveViewport && scroller.scrollTop > 0) {
+        scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
       }
+      view.requestMeasure();
     }
   });
 }
@@ -181,6 +205,12 @@ class MdxIslandWidget extends WidgetType {
     this.islandId = `${hashString(filePath)}-${hashString(jsx)}`;
   }
 
+  get estimatedHeight(): number {
+    const defaultHeight = this.tagName === "details" ? 28 : 360;
+    const contentHeight = islandHeights.get(this.islandId) ?? defaultHeight;
+    return this.tagName === "details" ? contentHeight : contentHeight + 40;
+  }
+
   eq(other: MdxIslandWidget): boolean {
     // Intentionally ignore `pos` so typing prose elsewhere never reloads the live component!
     return (
@@ -195,7 +225,7 @@ class MdxIslandWidget extends WidgetType {
   toDOM(view: EditorView): HTMLElement {
     ensureIslandResizeListener();
 
-    const wrapper = document.createElement("span");
+    const wrapper = document.createElement("div");
     wrapper.className =
       this.tagName === "details"
         ? "cm-mdx-island cm-mdx-island-details"
@@ -229,7 +259,7 @@ class MdxIslandWidget extends WidgetType {
     const iframe = document.createElement("iframe");
     iframe.className = "cm-mdx-island-frame";
     iframe.title = this.tagName;
-    const defaultHeight = this.tagName === "details" ? 28 : 220;
+    const defaultHeight = this.tagName === "details" ? 28 : 360;
     const initialHeight = islandHeights.get(this.islandId) ?? defaultHeight;
     iframe.style.height = `${initialHeight}px`;
 
@@ -237,7 +267,7 @@ class MdxIslandWidget extends WidgetType {
       `${this.baseUrl}/island?file=${encodeURIComponent(this.filePath)}&jsx=${encodeURIComponent(this.jsx)}&id=${encodeURIComponent(this.islandId)}&theme=${this.theme}&v=${this.revision}-${nonce}`;
 
     iframe.src = buildSrc(0);
-    islandIframes.set(this.islandId, iframe);
+    islandEntries.set(this.islandId, { iframe, wrapper, view });
 
     let localReloads = 0;
     reloadBtn.onmousedown = (e) => {
@@ -252,8 +282,11 @@ class MdxIslandWidget extends WidgetType {
     return wrapper;
   }
 
-  destroy(): void {
-    islandIframes.delete(this.islandId);
+  destroy(dom: HTMLElement): void {
+    const entry = islandEntries.get(this.islandId);
+    if (entry && entry.wrapper === dom) {
+      islandEntries.delete(this.islandId);
+    }
   }
 
   ignoreEvent(): boolean {
@@ -375,12 +408,16 @@ class MarkdownImageWidget extends WidgetType {
     super();
   }
 
+  get estimatedHeight(): number {
+    return 240;
+  }
+
   eq(other: MarkdownImageWidget): boolean {
     return this.src === other.src && this.alt === other.alt;
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement("span");
+    const wrap = document.createElement("div");
     wrap.className = "cm-md-image-wrap";
 
     const img = document.createElement("img");
@@ -389,6 +426,9 @@ class MarkdownImageWidget extends WidgetType {
     img.alt = this.alt;
     img.loading = "lazy";
     img.title = this.alt || "Click to edit image Markdown";
+    img.onload = () => {
+      view.requestMeasure();
+    };
     img.onmousedown = (e) => {
       e.preventDefault();
       const targetPos = Math.min(this.pos, view.state.doc.length);
@@ -422,6 +462,14 @@ class PageHeaderWidget extends WidgetType {
     private readonly sourceLabel: string | null,
   ) {
     super();
+  }
+
+  get estimatedHeight(): number {
+    let h = 24;
+    if (this.title) h += 46;
+    if (this.description) h += 32;
+    if (this.date || this.tags.length > 0 || this.sourceLabel) h += 28;
+    return h;
   }
 
   eq(other: PageHeaderWidget): boolean {
@@ -699,6 +747,10 @@ class MarkdownTableWidget extends WidgetType {
     private readonly pos: number,
   ) {
     super();
+  }
+
+  get estimatedHeight(): number {
+    return 44 + this.parsed.rows.length * 34;
   }
 
   eq(other: MarkdownTableWidget): boolean {
@@ -1214,6 +1266,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
               from: blockFrom,
               to: blockTo,
               deco: Decoration.replace({
+                block: true,
                 widget: new PageHeaderWidget(
                   displayTitle,
                   parsed.description,
@@ -1356,6 +1409,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
             from: blockFrom,
             to: blockTo,
             deco: Decoration.replace({
+              block: true,
               widget: new PageHeaderWidget(
                 displayTitle,
                 parsed.description,
@@ -1424,6 +1478,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
               from: tableFrom,
               to: tableTo,
               deco: Decoration.replace({
+                block: true,
                 widget: new MarkdownTableWidget(
                   text.slice(tableFrom, tableTo),
                   { headers, alignments, rows },
@@ -1452,6 +1507,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         from: line.from,
         to: line.to,
         deco: Decoration.replace({
+          block: true,
           widget: new MarkdownImageWidget(src, mdImg[1], line.from),
         }),
       });
@@ -1477,6 +1533,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           from: block.from,
           to: block.to,
           deco: Decoration.replace({
+            block: true,
             widget: new MdxIslandWidget(
               block.tagName,
               block.source,

@@ -27,8 +27,10 @@ interface ProjectInfo {
 const liveBuffers = new Map<string, string>();
 // Compiled JS bundles served by `/bundle.js?id=...`.
 const bundleCache = new Map<string, string>();
-// Compiled CSS cache keyed by `<projectRoot>:<mtimeMs>`.
+// Compiled CSS cache keyed by `<projectRoot>:<mtimeMs>`, plus in-flight dedupe
+// so multiple inline islands mounting together only compile Tailwind once.
 const cssCache = new Map<string, string>();
+const cssInflight = new Map<string, Promise<string>>();
 // Track the most recently active `public/` directory for root-relative `/media/...` fetches.
 let activePublicDir: string | null = null;
 let bundleSeq = 0;
@@ -186,6 +188,159 @@ export function notFound() { return null; }
 export function redirect() { return null; }
 `;
 
+function resolvePackageFromNodeModules(
+  nodeModulesDir: string,
+  specifier: string,
+): string | null {
+  const parts = specifier.split("/");
+  const pkgName = specifier.startsWith("@")
+    ? `${parts[0]}/${parts[1]}`
+    : parts[0];
+  const subpath = specifier.slice(pkgName.length);
+  const pkgDir = path.join(nodeModulesDir, pkgName);
+  const pkgJsonPath = path.join(pkgDir, "package.json");
+  if (!fs.existsSync(pkgJsonPath)) return null;
+
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
+      main?: string;
+      exports?: Record<string, unknown>;
+    };
+    const exportKey = subpath ? `.${subpath}` : ".";
+    const pickTarget = (entry: unknown): string | null => {
+      if (typeof entry === "string") return entry;
+      if (entry && typeof entry === "object") {
+        const obj = entry as Record<string, unknown>;
+        for (const cond of ["browser", "import", "default", "require"]) {
+          const hit = pickTarget(obj[cond]);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    if (pkg.exports && exportKey in pkg.exports) {
+      const target = pickTarget(pkg.exports[exportKey]);
+      if (target) {
+        const resolved = path.resolve(pkgDir, target);
+        if (fs.existsSync(resolved)) return resolved;
+      }
+    }
+    if (!subpath && pkg.main) {
+      const resolved = resolveWithExtensions(path.resolve(pkgDir, pkg.main));
+      if (resolved) return resolved;
+    }
+    if (subpath) {
+      const resolved = resolveWithExtensions(
+        path.join(pkgDir, subpath.slice(1)),
+      );
+      if (resolved) return resolved;
+    }
+    return resolveWithExtensions(path.join(pkgDir, "index"));
+  } catch {
+    return null;
+  }
+}
+
+function findExternalJsRuntime(): string | null {
+  const home = process.env.HOME ?? "";
+  const candidates = [
+    Bun.which("bun"),
+    home ? path.join(home, ".bun/bin/bun") : null,
+    "/opt/homebrew/bin/bun",
+    "/usr/local/bin/bun",
+    Bun.which("node"),
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+const POSTCSS_RUNNER_SCRIPT = `
+(async () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { createRequire } = require("node:module");
+  const root = process.env.WRITER_CSS_ROOT;
+  const cssPath = process.env.WRITER_CSS_PATH;
+  const req = createRequire(path.join(root, "package.json"));
+  const postcss = req("postcss");
+  const plugins = [];
+  try {
+    const tw4 = req("@tailwindcss/postcss");
+    plugins.push(tw4({ base: root }));
+  } catch {
+    const tw3 = req("tailwindcss");
+    plugins.push(tw3());
+  }
+  const raw = fs.readFileSync(cssPath, "utf8");
+  const result = await postcss(plugins).process(raw, { from: cssPath });
+  process.stdout.write(result.css);
+})().catch((err) => {
+  process.stderr.write(String(err && err.stack ? err.stack : err));
+  process.exit(1);
+});
+`;
+
+async function compileProjectTailwindCss(
+  projectRoot: string,
+  globalsCssPath: string,
+): Promise<string> {
+  // Primary path: run PostCSS + Tailwind via the user's local `bun` or `node`
+  // runtime. A compiled Bun binary (`writer-mdx`) cannot resolve external
+  // `node_modules` via `createRequire` ($bunfs isolation), and macOS Hardened
+  // Runtime blocks loading third-party `.node` addons (like `@tailwindcss/oxide`)
+  // inside the signed sidecar process itself.
+  const runtime = findExternalJsRuntime();
+  if (runtime) {
+    const proc = Bun.spawn([runtime, "-e", POSTCSS_RUNNER_SCRIPT], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        WRITER_CSS_ROOT: projectRoot,
+        WRITER_CSS_PATH: globalsCssPath,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode === 0 && stdout.trim().length > 0) {
+      return stdout;
+    }
+    throw new Error(
+      `External PostCSS runtime (${path.basename(runtime)}) exited ${exitCode}: ${stderr.trim()}`,
+    );
+  }
+
+  // Fallback for dev mode when running under Bun without a separate runtime lookup.
+  const projectRequire = createRequire(path.join(projectRoot, "package.json"));
+  const postcss = projectRequire("postcss") as (
+    plugins: unknown[],
+  ) => {
+    process: (
+      css: string,
+      opts: { from: string },
+    ) => Promise<{ css: string }>;
+  };
+  const tailwindPostcss = projectRequire("@tailwindcss/postcss") as (opts: {
+    base: string;
+  }) => unknown;
+
+  const rawCss = fs.readFileSync(globalsCssPath, "utf8");
+  const processed = await postcss([
+    tailwindPostcss({ base: projectRoot }),
+  ]).process(rawCss, { from: globalsCssPath });
+  return processed.css;
+}
+
 function createBundlerPlugin(
   project: ProjectInfo,
   virtualFiles: Map<string, { contents: string; loader: "tsx" | "jsx" | "ts" | "js" }>,
@@ -195,7 +350,6 @@ function createBundlerPlugin(
     project.nodeModulesDirs.find((nm) =>
       fs.existsSync(path.join(nm, "react/package.json")),
     ) ?? WRITER_NODE_MODULES;
-  const reactRequire = createRequire(path.join(reactRoot, "package.json"));
 
   return {
     name: "writer-mdx-resolver",
@@ -230,11 +384,8 @@ function createBundlerPlugin(
       build.onResolve(
         { filter: /^react(-dom)?(\/.*)?$/ },
         (args) => {
-          try {
-            return { path: reactRequire.resolve(args.path) };
-          } catch {
-            return undefined;
-          }
+          const resolved = resolvePackageFromNodeModules(reactRoot, args.path);
+          return resolved ? { path: resolved } : undefined;
         },
       );
 
@@ -612,29 +763,23 @@ body {
   const cached = cssCache.get(cacheKey);
   if (cached) return cached;
 
-  try {
-    const projectRequire = createRequire(path.join(project.root, "package.json"));
-    const postcss = projectRequire("postcss") as (
-      plugins: unknown[],
-    ) => {
-      process: (
-        css: string,
-        opts: { from: string },
-      ) => Promise<{ css: string }>;
-    };
-    const tailwindPostcss = projectRequire("@tailwindcss/postcss") as (opts: {
-      base: string;
-    }) => unknown;
+  const inflight = cssInflight.get(cacheKey);
+  if (inflight) return inflight;
 
-    const rawCss = fs.readFileSync(project.globalsCssPath, "utf8");
-    const processed = await postcss([
-      tailwindPostcss({ base: project.root }),
-    ]).process(rawCss, { from: project.globalsCssPath });
+  const projectRoot = project.root;
+  const globalsCssPath = project.globalsCssPath;
 
-    // Layer font variable defaults & clean iframe host overrides on top of the project's CSS.
-    const combined = `
+  const compilePromise = (async () => {
+    try {
+      const processedCss = await compileProjectTailwindCss(
+        projectRoot,
+        globalsCssPath,
+      );
+
+      // Layer font variable defaults & clean iframe host overrides on top of the project's CSS.
+      const combined = `
 ${katexCss}
-${processed.css}
+${processedCss}
 :root {
   --font-source-serif: "Source Serif 4", "Iowan Old Style", Georgia, serif;
   --font-arizona-flare: "Source Serif 4", Georgia, serif;
@@ -717,13 +862,19 @@ body[data-theme="dark"] .text-gray-600 {
   white-space: pre-wrap;
 }
 `;
-    cssCache.clear();
-    cssCache.set(cacheKey, combined);
-    return combined;
-  } catch (err) {
-    console.error("Tailwind CSS compilation fallback:", err);
-    return fallbackCss;
-  }
+      cssCache.clear();
+      cssCache.set(cacheKey, combined);
+      return combined;
+    } catch (err) {
+      console.error("Tailwind CSS compilation fallback:", err);
+      return fallbackCss;
+    } finally {
+      cssInflight.delete(cacheKey);
+    }
+  })();
+
+  cssInflight.set(cacheKey, compilePromise);
+  return compilePromise;
 }
 
 function storeBundle(js: string): string {
@@ -747,7 +898,7 @@ function renderHtmlPage(opts: {
   const scriptUrl = `/bundle.js?id=${encodeURIComponent(opts.bundleId)}`;
   const themeStyle =
     opts.theme === "dark"
-      ? `--writer-bg: #191816; --writer-fg: #eae5dc; --color-background: #191816; --background: #191816; --color-foreground: #eae5dc; --foreground: #eae5dc; --color-link: #7ab3ff; --color-chart-ink: #eae5dc; --color-chart-muted: #9b9488; --color-chart-hairline: #49433a;`
+      ? `--writer-bg: #191816; --writer-fg: #eae5dc; --color-background: #191816; --background: #191816; --color-foreground: #eae5dc; --foreground: #eae5dc; --color-link: #7ab3ff; --color-chart-ink: #eae5dc; --color-chart-muted: #9b9488; --color-chart-hairline: #49433a; --color-chart-series-1: #5c9ad2; --color-chart-series-2: #e07a47;`
       : `--writer-bg: #faf8f4; --writer-fg: #1f1e1b; --color-background: #faf8f4; --background: #faf8f4;`;
 
   return `<!doctype html>

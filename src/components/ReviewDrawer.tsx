@@ -1,21 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  Brain,
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Eye,
   EyeOff,
+  FileText,
   History,
   Loader2,
   MessageSquare,
   Pencil,
   Pin,
   Plus,
+  Search,
   Settings2,
   ShieldAlert,
   Sparkles,
+  Terminal,
   Trash2,
   Wand2,
   X,
@@ -29,6 +34,7 @@ import type {
   ChatThreadItem,
   EditKind,
   EffortLevel,
+  LlmActivityEvent,
   ProviderKind,
   ProviderStatus,
   RejectedEdit,
@@ -49,6 +55,8 @@ interface ReviewDrawerProps {
   onEffortChange: (effort: EffortLevel) => void;
   providerStatus: ProviderStatus | null;
   running: boolean;
+  liveActivity: LlmActivityEvent[];
+  runStartedAt: number | null;
   error: string | null;
   hunks: ActiveHunk[];
   focusedId: string | null;
@@ -206,6 +214,8 @@ export function ReviewDrawer({
   onEffortChange,
   providerStatus,
   running,
+  liveActivity,
+  runStartedAt,
   error,
   hunks,
   focusedId,
@@ -310,10 +320,31 @@ export function ReviewDrawer({
     }
   }, [activeSelection?.from, activeSelection?.to]);
 
+  const [expandedActivityIds, setExpandedActivityIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [expandedThoughtIds, setExpandedThoughtIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [elapsedSecs, setElapsedSecs] = useState(0);
+
+  useEffect(() => {
+    if (!running || !runStartedAt) {
+      setElapsedSecs(0);
+      return;
+    }
+    const tick = () => {
+      setElapsedSecs(Math.max(0, (Date.now() - runStartedAt) / 1000));
+    };
+    tick();
+    const id = window.setInterval(tick, 200);
+    return () => window.clearInterval(id);
+  }, [running, runStartedAt]);
+
   // Keep latest message visible as the conversation grows.
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, running]);
+  }, [messages.length, running, liveActivity.length]);
 
   // Auto-open the pending changes tray when new edits arrive.
   useEffect(() => {
@@ -644,6 +675,97 @@ export function ReviewDrawer({
                     </div>
                   ) : (
                     <div className="chat-bubble-assistant">
+                      {msg.activity && msg.activity.length > 0 && (
+                        <div className="activity-history">
+                          <button
+                            type="button"
+                            className="activity-history-toggle"
+                            onClick={() =>
+                              setExpandedActivityIds((prev) => ({
+                                ...prev,
+                                [msg.id]: !prev[msg.id],
+                              }))
+                            }
+                          >
+                            {expandedActivityIds[msg.id] ? (
+                              <ChevronDown size={12} />
+                            ) : (
+                              <ChevronRight size={12} />
+                            )}
+                            <span>
+                              {msg.activity.length}{" "}
+                              {msg.activity.length === 1 ? "step" : "steps"}
+                            </span>
+                          </button>
+                          {expandedActivityIds[msg.id] && (
+                            <div className="activity-list is-compact">
+                              {msg.activity.map((step) => {
+                                const thoughtKey = `${msg.id}:${step.id}`;
+                                const isThoughtExpanded =
+                                  Boolean(expandedThoughtIds[thoughtKey]);
+                                const isLongDetail =
+                                  (step.detail?.length ?? 0) > 140;
+                                return (
+                                  <div
+                                    key={step.id}
+                                    className={`activity-step is-${step.kind} is-${step.status}`}
+                                  >
+                                    <div className="activity-step-row">
+                                      <span className="activity-step-icon">
+                                        {step.kind === "thinking" ? (
+                                          <Brain size={11} />
+                                        ) : step.kind === "command" ? (
+                                          <Terminal size={11} />
+                                        ) : step.label.startsWith("Search") ||
+                                          step.label.startsWith("Find") ||
+                                          step.label.startsWith("Web") ? (
+                                          <Search size={11} />
+                                        ) : (
+                                          <FileText size={11} />
+                                        )}
+                                      </span>
+                                      <span
+                                        className="activity-step-label"
+                                        title={step.label}
+                                      >
+                                        {step.label}
+                                      </span>
+                                      <Check
+                                        size={11}
+                                        className="activity-step-done"
+                                      />
+                                    </div>
+                                    {step.detail && (
+                                      <div
+                                        className={`activity-step-detail ${step.kind === "thinking" ? "is-thought" : ""} ${isThoughtExpanded ? "is-expanded" : ""}`}
+                                        onClick={
+                                          isLongDetail
+                                            ? () =>
+                                                setExpandedThoughtIds(
+                                                  (prev) => ({
+                                                    ...prev,
+                                                    [thoughtKey]:
+                                                      !prev[thoughtKey],
+                                                  }),
+                                                )
+                                            : undefined
+                                        }
+                                        title={
+                                          isLongDetail
+                                            ? "Click to expand or collapse"
+                                            : undefined
+                                        }
+                                      >
+                                        {step.detail}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                       <ChatMarkdown text={msg.content} />
                       {(msg.editCount || msg.commentCount || msg.meta) && (
                         <div className="chat-msg-footer">
@@ -764,9 +886,91 @@ export function ReviewDrawer({
             )}
 
             {running && (
-              <div className="chat-thinking">
-                <Loader2 size={13} className="spin" />
-                <span>Thinking…</span>
+              <div className="activity-feed" role="status" aria-live="polite">
+                <div className="chat-thinking">
+                  <Loader2 size={13} className="spin" />
+                  <span className="chat-thinking-label">
+                    {liveActivity.length > 0
+                      ? liveActivity[liveActivity.length - 1].status ===
+                        "running"
+                        ? liveActivity[liveActivity.length - 1].label
+                        : "Thinking…"
+                      : "Thinking…"}
+                  </span>
+                  {elapsedSecs >= 0.5 && (
+                    <span className="chat-thinking-timer">
+                      {elapsedSecs.toFixed(1)}s
+                    </span>
+                  )}
+                </div>
+
+                {liveActivity.length > 0 && (
+                  <div className="activity-list">
+                    {liveActivity.map((step) => {
+                      const thoughtKey = `live:${step.id}`;
+                      const isThoughtExpanded =
+                        Boolean(expandedThoughtIds[thoughtKey]);
+                      const isLongDetail = (step.detail?.length ?? 0) > 140;
+                      return (
+                        <div
+                          key={step.id}
+                          className={`activity-step is-${step.kind} is-${step.status}`}
+                        >
+                          <div className="activity-step-row">
+                            <span className="activity-step-icon">
+                              {step.kind === "thinking" ? (
+                                <Brain size={11} />
+                              ) : step.kind === "command" ? (
+                                <Terminal size={11} />
+                              ) : step.label.startsWith("Search") ||
+                                step.label.startsWith("Find") ||
+                                step.label.startsWith("Web") ? (
+                                <Search size={11} />
+                              ) : (
+                                <FileText size={11} />
+                              )}
+                            </span>
+                            <span
+                              className="activity-step-label"
+                              title={step.label}
+                            >
+                              {step.label}
+                            </span>
+                            {step.status === "running" ? (
+                              <Loader2
+                                size={10}
+                                className="spin activity-step-spinner"
+                              />
+                            ) : (
+                              <Check size={11} className="activity-step-done" />
+                            )}
+                          </div>
+                          {step.detail && (
+                            <div
+                              className={`activity-step-detail ${step.kind === "thinking" ? "is-thought" : ""} ${isThoughtExpanded ? "is-expanded" : ""}`}
+                              onClick={
+                                isLongDetail
+                                  ? () =>
+                                      setExpandedThoughtIds((prev) => ({
+                                        ...prev,
+                                        [thoughtKey]: !prev[thoughtKey],
+                                      }))
+                                  : undefined
+                              }
+                              title={
+                                isLongDetail
+                                  ? "Click to expand or collapse"
+                                  : undefined
+                              }
+                            >
+                              {step.detail}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

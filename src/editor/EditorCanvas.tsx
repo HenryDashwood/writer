@@ -5,8 +5,19 @@ import {
   historyKeymap,
   indentWithTab,
 } from "@codemirror/commands";
-import { Compartment, EditorState } from "@codemirror/state";
-import { EditorView, keymap, placeholder } from "@codemirror/view";
+import {
+  Compartment,
+  EditorState,
+  StateEffect,
+  StateField,
+} from "@codemirror/state";
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  keymap,
+  placeholder,
+} from "@codemirror/view";
 import type { EditKind, ResolvedComment, ResolvedHunk } from "../types";
 import { extensionsForFile, getDocumentModeInfo } from "./codeMode";
 import {
@@ -28,11 +39,32 @@ import {
   setHunksEffect,
   stepHunk,
 } from "./diffExtension";
+import {
+  clearFind,
+  type FindOptions,
+  type FindStateSnapshot,
+  replaceAllMatches,
+  replaceCurrentMatch,
+  searchExtension,
+  stepFindMatch,
+  updateFindQuery,
+} from "./searchExtension";
 
 export interface SelectionSnapshot {
   from: number;
   to: number;
   text: string;
+  isLineFallback?: boolean;
+}
+
+export interface CursorAnchorRect {
+  top: number;
+  bottom: number;
+  left: number;
+  contentLeft: number;
+  contentWidth: number;
+  paneWidth: number;
+  paneHeight: number;
 }
 
 export interface EditorCanvasHandle {
@@ -40,6 +72,16 @@ export interface EditorCanvasHandle {
   replaceContentSilently: (content: string) => void;
   getContent: () => string;
   getSelection: () => SelectionSnapshot | null;
+  getCursorAnchorRect: (
+    range?: { from: number; to: number } | null,
+  ) => CursorAnchorRect | null;
+  setCmdKRange: (range: { from: number; to: number } | null) => void;
+  setFindOptions: (options: FindOptions) => void;
+  stepFind: (delta: 1 | -1) => void;
+  replaceFindMatch: (replacement: string) => void;
+  replaceAllFindMatches: (replacement: string) => number;
+  clearFind: (selectActiveMatch?: boolean) => void;
+  focus: () => void;
   setPassResults: (hunks: ResolvedHunk[], comments: ResolvedComment[]) => void;
   focusHunk: (id: string | null) => void;
   focusComment: (id: string | null) => void;
@@ -61,8 +103,10 @@ interface EditorCanvasProps {
   onChange: (content: string) => void;
   onSelectionChange?: (selection: SelectionSnapshot | null) => void;
   onDiffStateChange: (state: DiffOverlayState) => void;
+  onFindStateChange?: (state: FindStateSnapshot) => void;
   onSaveShortcut: () => void;
   onCmdKShortcut: () => void;
+  onFindShortcut?: (withReplace: boolean) => void;
 }
 
 /**
@@ -140,6 +184,39 @@ function computeMinimalChange(prev: string, next: string) {
   return { from: start, to: prevEnd, insert: next.slice(start, nextEnd) };
 }
 
+const setCmdKRangeEffect = StateEffect.define<{
+  from: number;
+  to: number;
+} | null>();
+
+const cmdKRangeMark = Decoration.mark({ class: "cm-cmdk-range" });
+
+const cmdKRangeField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setCmdKRangeEffect)) {
+        const range = effect.value;
+        if (range && range.from < range.to) {
+          const from = Math.max(0, Math.min(range.from, tr.state.doc.length));
+          const to = Math.max(from, Math.min(range.to, tr.state.doc.length));
+          next =
+            from < to
+              ? Decoration.set([cmdKRangeMark.range(from, to)])
+              : Decoration.none;
+        } else {
+          next = Decoration.none;
+        }
+      }
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
 export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
   function EditorCanvas(
     {
@@ -150,8 +227,10 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       onChange,
       onSelectionChange,
       onDiffStateChange,
+      onFindStateChange,
       onSaveShortcut,
       onCmdKShortcut,
+      onFindShortcut,
     },
     ref,
   ) {
@@ -162,16 +241,20 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const onChangeRef = useRef(onChange);
     const onSelectionRef = useRef(onSelectionChange);
     const onDiffRef = useRef(onDiffStateChange);
+    const onFindStateRef = useRef(onFindStateChange);
     const onSaveRef = useRef(onSaveShortcut);
     const onCmdKRef = useRef(onCmdKShortcut);
+    const onFindShortcutRef = useRef(onFindShortcut);
     const forceSourceRef = useRef(forceSourceMode);
     const suppressChangeRef = useRef(false);
 
     onChangeRef.current = onChange;
     onSelectionRef.current = onSelectionChange;
     onDiffRef.current = onDiffStateChange;
+    onFindStateRef.current = onFindStateChange;
     onSaveRef.current = onSaveShortcut;
     onCmdKRef.current = onCmdKShortcut;
+    onFindShortcutRef.current = onFindShortcut;
     forceSourceRef.current = forceSourceMode;
 
     const isCode = getDocumentModeInfo(filePath).isCode || forceSourceMode;
@@ -193,6 +276,8 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
             extensionsForFile(filePath, forceSourceMode),
           ),
           EditorView.lineWrapping,
+          cmdKRangeField,
+          searchExtension((findSnap) => onFindStateRef.current?.(findSnap)),
           diffOverlayExtension((diffState) => onDiffRef.current(diffState)),
           placeholder("Open a folder or start writing…"),
           keymap.of([
@@ -207,6 +292,20 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
               key: "Mod-k",
               run: () => {
                 onCmdKRef.current();
+                return true;
+              },
+            },
+            {
+              key: "Mod-f",
+              run: () => {
+                onFindShortcutRef.current?.(false);
+                return true;
+              },
+            },
+            {
+              key: "Mod-Alt-f",
+              run: () => {
+                onFindShortcutRef.current?.(true);
                 return true;
               },
             },
@@ -319,13 +418,76 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         if (main.from === main.to) {
           const line = view.state.doc.lineAt(main.from);
           if (!line.text.trim()) return null;
-          return { from: line.from, to: line.to, text: line.text };
+          return {
+            from: line.from,
+            to: line.to,
+            text: line.text,
+            isLineFallback: true,
+          };
         }
         return {
           from: main.from,
           to: main.to,
           text: view.state.sliceDoc(main.from, main.to),
+          isLineFallback: false,
         };
+      },
+      getCursorAnchorRect(range?: { from: number; to: number } | null) {
+        const view = viewRef.current;
+        const host = hostRef.current;
+        if (!view || !host) return null;
+        const pane = host.closest(".editor-pane") ?? host;
+        const paneRect = pane.getBoundingClientRect();
+        const contentRect = view.contentDOM.getBoundingClientRect();
+
+        const main = view.state.selection.main;
+        const fromPos = Math.max(
+          0,
+          Math.min(range?.from ?? main.from, view.state.doc.length),
+        );
+        const toPos = Math.max(
+          fromPos,
+          Math.min(range?.to ?? main.to, view.state.doc.length),
+        );
+
+        const startCoords = view.coordsAtPos(fromPos);
+        if (!startCoords) return null;
+        const endCoords = view.coordsAtPos(toPos) ?? startCoords;
+
+        return {
+          top: startCoords.top - paneRect.top,
+          bottom: Math.max(startCoords.bottom, endCoords.bottom) - paneRect.top,
+          left: startCoords.left - paneRect.left,
+          contentLeft: contentRect.left - paneRect.left,
+          contentWidth: contentRect.width,
+          paneWidth: paneRect.width,
+          paneHeight: paneRect.height,
+        };
+      },
+      setCmdKRange(range: { from: number; to: number } | null) {
+        const view = viewRef.current;
+        if (!view) return;
+        view.dispatch({ effects: setCmdKRangeEffect.of(range) });
+      },
+      setFindOptions(options: FindOptions) {
+        if (viewRef.current) updateFindQuery(viewRef.current, options);
+      },
+      stepFind(delta: 1 | -1) {
+        if (viewRef.current) stepFindMatch(viewRef.current, delta);
+      },
+      replaceFindMatch(replacement: string) {
+        if (viewRef.current) replaceCurrentMatch(viewRef.current, replacement);
+      },
+      replaceAllFindMatches(replacement: string) {
+        return viewRef.current
+          ? replaceAllMatches(viewRef.current, replacement)
+          : 0;
+      },
+      clearFind(selectActiveMatch = true) {
+        if (viewRef.current) clearFind(viewRef.current, selectActiveMatch);
+      },
+      focus() {
+        viewRef.current?.focus();
       },
       setPassResults(hunks: ResolvedHunk[], comments: ResolvedComment[]) {
         const view = viewRef.current;

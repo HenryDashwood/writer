@@ -35,6 +35,7 @@ import {
   loadDocumentThreads,
   moveEntry,
   onCheckForUpdates,
+  onLlmActivity,
   onWorkspaceFileChanged,
   onWorkspaceTreeChanged,
   openWithDefaultApp,
@@ -56,6 +57,7 @@ import {
   saveSkill,
   trashEntry,
 } from "./api";
+import { FindBar } from "./components/FindBar";
 import {
   defaultModelForProvider,
   ReviewDrawer,
@@ -68,8 +70,13 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { useWriterUpdates, WriterUpdates } from "./components/WriterUpdates";
 import type { ActiveComment, DiffOverlayState } from "./editor/diffExtension";
+import type {
+  FindOptions,
+  FindStateSnapshot,
+} from "./editor/searchExtension";
 import { getDocumentModeInfo } from "./editor/codeMode";
 import {
+  type CursorAnchorRect,
   EditorCanvas,
   type EditorCanvasHandle,
   type SelectionSnapshot,
@@ -86,6 +93,7 @@ import type {
   EffortLevel,
   FileNode,
   HeadingItem,
+  LlmActivityEvent,
   PageMetadata,
   PromptConfig,
   ProviderKind,
@@ -218,8 +226,52 @@ function buildThreadTitle(userText: string, skillSlug?: string | null): string {
   return combined.length > 56 ? `${combined.slice(0, 53)}…` : combined;
 }
 
+function computeCmdKModalStyle(
+  anchor: CursorAnchorRect | null,
+): React.CSSProperties {
+  if (!anchor || anchor.paneWidth <= 0) {
+    return {
+      top: 24,
+      left: "50%",
+      transform: "translateX(-50%)",
+      width: "min(520px, calc(100% - 32px))",
+    };
+  }
+
+  const margin = 16;
+  const maxPaneWidth = Math.max(240, anchor.paneWidth - margin * 2);
+  const preferredWidth = Math.min(540, Math.max(360, anchor.contentWidth));
+  const width = Math.min(preferredWidth, maxPaneWidth);
+
+  const rawLeft = anchor.contentLeft;
+  const left = Math.max(
+    margin,
+    Math.min(rawLeft, anchor.paneWidth - width - margin),
+  );
+
+  // Anchor bottom edge 10px above the cursor/selection line when there is room;
+  // automatically flip below the selection if cursor is near the very top edge.
+  const gap = 10;
+  const minRoomAbove = 112;
+  if (anchor.top >= minRoomAbove) {
+    const bottom = Math.max(
+      margin,
+      Math.min(anchor.paneHeight - anchor.top + gap, anchor.paneHeight - 96),
+    );
+    return { left, width, bottom };
+  }
+
+  const top = Math.max(
+    margin,
+    Math.min(anchor.bottom + gap, Math.max(margin, anchor.paneHeight - 110)),
+  );
+  return { left, width, top };
+}
+
 export default function App() {
   const editorRef = useRef<EditorCanvasHandle | null>(null);
+  const editorPaneRef = useRef<HTMLDivElement | null>(null);
+  const cmdKFormRef = useRef<HTMLFormElement | null>(null);
   const cmdKInputRef = useRef<HTMLInputElement | null>(null);
 
   const [theme, setTheme] = useState<"light" | "dark">(() =>
@@ -331,14 +383,36 @@ export default function App() {
   const [settingsSection, setSettingsSection] =
     useState<SettingsSection>("skills");
   const [runningPass, setRunningPass] = useState(false);
+  const [liveActivity, setLiveActivity] = useState<LlmActivityEvent[]>([]);
+  const liveActivityRef = useRef<LlmActivityEvent[]>([]);
+  liveActivityRef.current = liveActivity;
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
   const [passError, setPassError] = useState<string | null>(null);
 
-  // Cmd+K prompt bar state
+  // Cmd+K floating modal state
   const [cmdKOpen, setCmdKOpen] = useState(false);
   const [cmdKSelection, setCmdKSelection] = useState<SelectionSnapshot | null>(
     null,
   );
+  const [cmdKAnchor, setCmdKAnchor] = useState<CursorAnchorRect | null>(null);
   const [cmdKPrompt, setCmdKPrompt] = useState("");
+
+  // Cmd+F Find & Replace state
+  const [findOpen, setFindOpen] = useState(false);
+  const [findShowReplace, setFindShowReplace] = useState(false);
+  const [findFocusNonce, setFindFocusNonce] = useState(0);
+  const [findOptions, setFindOptions] = useState<FindOptions>({
+    query: "",
+    caseSensitive: false,
+    wholeWord: false,
+    regex: false,
+  });
+  const [findReplaceText, setFindReplaceText] = useState("");
+  const [findSnapshot, setFindSnapshot] = useState<FindStateSnapshot>({
+    total: 0,
+    currentIndex: -1,
+    error: null,
+  });
 
   const [diffState, setDiffState] = useState<DiffOverlayState>({
     hunks: [],
@@ -378,13 +452,11 @@ export default function App() {
       .catch(() => {});
   }, [activeFilePath, isMdxFile, mdxServerUrl]);
 
-  // Keep the sidecar's live buffer primed when opening an `.mdx` file or once the server boots.
+  // Prime the sidecar's live buffer without tearing down & reloading mounted islands.
   useEffect(() => {
     if (!mdxServerUrl || !activeFilePath || !isMdxFile) return;
     const content = editorRef.current?.getContent() ?? "";
-    void pushMdxBuffer(mdxServerUrl, activeFilePath, content).then(() => {
-      setIslandRev((r) => r + 1);
-    });
+    void pushMdxBuffer(mdxServerUrl, activeFilePath, content).catch(() => {});
   }, [mdxServerUrl, activeFilePath, isMdxFile]);
 
   const scheduleBufferSync = useCallback((text: string) => {
@@ -863,6 +935,33 @@ export default function App() {
     };
   }, [handleRefreshWorkspace, reconcileDiskChange]);
 
+  // Subscribe to real-time model thinking/tool/command events during active turns.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    onLlmActivity((event) => {
+      setLiveActivity((prev) => {
+        const idx = prev.findIndex((item) => item.id === event.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            ...event,
+            detail: event.detail ?? next[idx].detail,
+          };
+          return next;
+        }
+        return [...prev, event];
+      });
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   const handleOpenFolder = useCallback(async () => {
     try {
       const picked = await pickWorkspaceFolder();
@@ -1193,6 +1292,20 @@ export default function App() {
       persistWorkspaceThreads(scopeKey, threadId, threadsAfterUser);
 
       setRunningPass(true);
+      setRunStartedAt(Date.now());
+      setLiveActivity(
+        opts.skill?.runner === "pangram"
+          ? [
+              {
+                id: "pangram-run",
+                kind: "status",
+                label: "Scanning text with Pangram v3",
+                detail: null,
+                status: "running",
+              },
+            ]
+          : [],
+      );
       setPassError(null);
       setShowRight(true);
 
@@ -1289,6 +1402,10 @@ export default function App() {
         setRejectedEdits(res.rejected);
 
         const secs = (res.duration_ms / 1000).toFixed(1);
+        const completedSteps = liveActivityRef.current.map((s) => ({
+          ...s,
+          status: "done" as const,
+        }));
         appendAssistantItem({
           id: `a-${Date.now()}`,
           role: "assistant",
@@ -1300,11 +1417,14 @@ export default function App() {
           editCount: res.hunks.length,
           commentCount: res.comments.length,
           meta: `${res.model_used} · ${secs}s`,
+          activity: completedSteps.length > 0 ? completedSteps : undefined,
         });
       } catch (err) {
         setPassError(String(err));
       } finally {
         setRunningPass(false);
+        setRunStartedAt(null);
+        setLiveActivity([]);
       }
     },
     [chatMode, effort, model, persistWorkspaceThreads, provider, writerGuide],
@@ -1405,28 +1525,71 @@ export default function App() {
     [mutateActiveThreadMessages],
   );
 
+  const closeCmdK = useCallback((refocusEditor = false) => {
+    setCmdKOpen(false);
+    setCmdKAnchor(null);
+    editorRef.current?.setCmdKRange(null);
+    if (refocusEditor) {
+      window.requestAnimationFrame(() => editorRef.current?.focus());
+    }
+  }, []);
+
   const handleOpenCmdK = useCallback(() => {
+    if (!activeFileRef.current) return;
+    if (cmdKOpen && document.activeElement === cmdKInputRef.current) {
+      closeCmdK(true);
+      return;
+    }
     const sel = editorRef.current?.getSelection() ?? null;
+    const anchor = editorRef.current?.getCursorAnchorRect(sel) ?? null;
+    editorRef.current?.setCmdKRange(
+      sel ? { from: sel.from, to: sel.to } : null,
+    );
     setCmdKSelection(sel);
+    setCmdKAnchor(anchor);
     setCmdKPrompt("");
     setCmdKOpen(true);
-    window.setTimeout(() => cmdKInputRef.current?.focus(), 0);
-  }, []);
+    window.requestAnimationFrame(() => cmdKInputRef.current?.focus());
+  }, [closeCmdK, cmdKOpen]);
 
   const handleSubmitCmdK = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
       if (!cmdKPrompt.trim() || runningPass) return;
       const instruction = cmdKPrompt.trim();
-      setCmdKOpen(false);
+      closeCmdK(false);
       await sendChatTurn({
         userText: instruction,
         passMode: "custom",
         selection: cmdKSelection,
       });
     },
-    [cmdKPrompt, cmdKSelection, runningPass, sendChatTurn],
+    [closeCmdK, cmdKPrompt, cmdKSelection, runningPass, sendChatTurn],
   );
+
+  // Keep the floating Cmd+K modal anchored on scroll/resize and dismiss on outside click.
+  useEffect(() => {
+    if (!cmdKOpen) return;
+    const updateAnchor = () => {
+      const next = editorRef.current?.getCursorAnchorRect(cmdKSelection) ?? null;
+      if (next) setCmdKAnchor(next);
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (cmdKFormRef.current && target && !cmdKFormRef.current.contains(target)) {
+        closeCmdK(false);
+      }
+    };
+    const pane = editorPaneRef.current;
+    pane?.addEventListener("scroll", updateAnchor, { capture: true, passive: true });
+    window.addEventListener("resize", updateAnchor);
+    window.addEventListener("mousedown", onMouseDown);
+    return () => {
+      pane?.removeEventListener("scroll", updateAnchor, true);
+      window.removeEventListener("resize", updateAnchor);
+      window.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [closeCmdK, cmdKOpen, cmdKSelection]);
 
   const handleTurnCommentIntoEdit = useCallback(
     (comment: ActiveComment) => {
@@ -1448,6 +1611,51 @@ export default function App() {
     [sendChatTurn],
   );
 
+  const handleOpenFind = useCallback(
+    (withReplace = false) => {
+      if (!activeFileRef.current || settingsOpen) return;
+      const sel = editorRef.current?.getSelection() ?? null;
+      let nextOpts = findOptions;
+      if (
+        sel &&
+        !sel.isLineFallback &&
+        sel.text.length > 0 &&
+        sel.text.length <= 120 &&
+        !sel.text.includes("\n")
+      ) {
+        nextOpts = { ...findOptions, query: sel.text };
+        setFindOptions(nextOpts);
+      }
+      if (withReplace) {
+        setFindShowReplace(true);
+      }
+      setFindOpen(true);
+      setFindFocusNonce((n) => n + 1);
+      if (nextOpts.query) {
+        editorRef.current?.setFindOptions(nextOpts);
+      }
+    },
+    [findOptions, settingsOpen],
+  );
+
+  const handleCloseFind = useCallback(() => {
+    setFindOpen(false);
+    editorRef.current?.clearFind(true);
+    window.requestAnimationFrame(() => editorRef.current?.focus());
+  }, []);
+
+  const handleFindOptionsChange = useCallback((next: FindOptions) => {
+    setFindOptions(next);
+    editorRef.current?.setFindOptions(next);
+  }, []);
+
+  const handleReplaceAll = useCallback(() => {
+    const count = editorRef.current?.replaceAllFindMatches(findReplaceText) ?? 0;
+    if (count > 0) {
+      flashStatus(`Replaced ${count} ${count === 1 ? "match" : "matches"}`, 2000);
+    }
+  }, [findReplaceText, flashStatus]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey && e.key === ",") {
@@ -1462,6 +1670,12 @@ export default function App() {
       } else if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "l") {
         e.preventDefault();
         setShowRight((v) => !v);
+      } else if (e.metaKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        handleOpenFind(e.altKey);
+      } else if (e.metaKey && e.key.toLowerCase() === "g" && findOpen) {
+        e.preventDefault();
+        editorRef.current?.stepFind(e.shiftKey ? -1 : 1);
       } else if (e.metaKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         handleOpenCmdK();
@@ -1475,12 +1689,25 @@ export default function App() {
           setCreateFileTrigger((n) => n + 1);
         }
       } else if (e.key === "Escape" && cmdKOpen) {
-        setCmdKOpen(false);
+        e.preventDefault();
+        closeCmdK(true);
+      } else if (e.key === "Escape" && findOpen) {
+        e.preventDefault();
+        handleCloseFind();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cmdKOpen, handleOpenCmdK, handleOpenFolder, settingsOpen]);
+  }, [
+    closeCmdK,
+    cmdKOpen,
+    findOpen,
+    handleCloseFind,
+    handleOpenCmdK,
+    handleOpenFind,
+    handleOpenFolder,
+    settingsOpen,
+  ]);
 
   const fileName = activeFilePath
     ? activeFilePath.split("/").slice(-2).join("/")
@@ -1754,40 +1981,59 @@ export default function App() {
         )}
 
         <main className="center-stage">
-          <div className="editor-pane">
+          <div className="editor-pane" ref={editorPaneRef}>
+            {findOpen && activeFilePath && (
+              <FindBar
+                options={findOptions}
+                snapshot={findSnapshot}
+                showReplace={findShowReplace}
+                replaceText={findReplaceText}
+                focusNonce={findFocusNonce}
+                onOptionsChange={handleFindOptionsChange}
+                onToggleReplace={() => setFindShowReplace((v) => !v)}
+                onReplaceTextChange={setFindReplaceText}
+                onStep={(delta) => editorRef.current?.stepFind(delta)}
+                onReplaceOne={() =>
+                  editorRef.current?.replaceFindMatch(findReplaceText)
+                }
+                onReplaceAll={handleReplaceAll}
+                onClose={handleCloseFind}
+              />
+            )}
+
             {cmdKOpen && (
-              <form className="cmdk-bar" onSubmit={handleSubmitCmdK}>
+              <form
+                ref={cmdKFormRef}
+                className="cmdk-modal"
+                style={computeCmdKModalStyle(cmdKAnchor)}
+                onSubmit={handleSubmitCmdK}
+                role="dialog"
+                aria-label="Inline edit prompt"
+              >
                 <div className="cmdk-scope">
                   <span className="cmdk-badge">⌘K</span>
                   <span>
                     {cmdKSelection
-                      ? `Scoped to selection (${cmdKSelection.text.trim().split(/\s+/).length} words)`
+                      ? cmdKSelection.isLineFallback
+                        ? "Current line"
+                        : `Selection (${cmdKSelection.text.trim().split(/\s+/).length} words)`
                       : "Whole document"}
                   </span>
                   <button
                     type="button"
                     className="icon-btn"
-                    onClick={() => setCmdKOpen(false)}
+                    onClick={() => closeCmdK(true)}
                     title="Close (Esc)"
                   >
-                    <X size={14} />
+                    <X size={13} />
                   </button>
                 </div>
-                {cmdKSelection && (
-                  <p className="cmdk-preview">
-                    “
-                    {cmdKSelection.text.length > 140
-                      ? `${cmdKSelection.text.slice(0, 137)}…`
-                      : cmdKSelection.text}
-                    ”
-                  </p>
-                )}
                 <div className="cmdk-input-row">
                   <input
                     ref={cmdKInputRef}
                     type="text"
                     className="cmdk-input"
-                    placeholder="Describe a targeted edit… (e.g. tighten this analogy, cut 15 words)"
+                    placeholder="Edit instruction… (e.g. tighten this, cut 15 words)"
                     value={cmdKPrompt}
                     onChange={(e) => setCmdKPrompt(e.target.value)}
                   />
@@ -1857,8 +2103,10 @@ export default function App() {
                 }}
                 onSelectionChange={setActiveSelection}
                 onDiffStateChange={setDiffState}
+                onFindStateChange={setFindSnapshot}
                 onSaveShortcut={handleSave}
                 onCmdKShortcut={handleOpenCmdK}
+                onFindShortcut={handleOpenFind}
               />
             </div>
 
@@ -1956,6 +2204,8 @@ export default function App() {
             onEffortChange={setEffort}
             providerStatus={providerStatus}
             running={runningPass}
+            liveActivity={liveActivity}
+            runStartedAt={runStartedAt}
             error={passError}
             hunks={diffState.hunks}
             focusedId={diffState.focusedId}

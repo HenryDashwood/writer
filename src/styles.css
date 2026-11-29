@@ -353,6 +353,7 @@ button {
 
 /* Center Editor Canvas */
 .editor-pane {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -376,6 +377,7 @@ button {
 
 .editor-host .cm-scroller {
   overflow: auto;
+  overflow-anchor: none;
   padding: 40px 32px 120px;
   font-family: var(--font-serif);
   font-size: 18px;
@@ -526,7 +528,8 @@ button {
 
 .cm-math-block {
   display: block;
-  margin: 12px 0;
+  margin: 0;
+  padding: 12px 0;
   text-align: center;
 }
 
@@ -1178,59 +1181,88 @@ button {
   color: var(--ink);
 }
 
-/* Docked Cmd+K prompt bar (sits cleanly above editor, never overlapping prose) */
-.cmdk-bar {
-  flex-shrink: 0;
-  padding: 10px 18px 12px;
+/* Floating Cmd+K modal anchored directly above the cursor/selection */
+@keyframes cmdkPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.cm-cmdk-range {
+  background: var(--accent-soft);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(184, 107, 26, 0.22);
+}
+
+:root[data-theme="dark"] .cm-cmdk-range {
+  box-shadow: 0 0 0 1px rgba(224, 155, 68, 0.28);
+}
+
+.cmdk-modal {
+  position: absolute;
+  z-index: 40;
+  padding: 9px 11px 10px;
+  border-radius: 11px;
   background: var(--sidebar-bg);
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.14),
+    0 2px 8px rgba(0, 0, 0, 0.06);
+  animation: cmdkPopIn 110ms ease-out;
+}
+
+:root[data-theme="dark"] .cmdk-modal {
+  background: var(--surface);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.48),
+    0 2px 10px rgba(0, 0, 0, 0.28);
 }
 
 .cmdk-scope {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-size: 11.5px;
   color: var(--muted);
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 
 .cmdk-scope > span:nth-child(2) {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cmdk-badge {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 4px;
   background: var(--accent-soft);
   color: var(--accent);
 }
 
-.cmdk-preview {
-  margin: 0 0 8px;
-  font-family: var(--font-serif);
-  font-size: 13px;
-  font-style: italic;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .cmdk-input-row {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
 }
 
 .cmdk-input {
   flex: 1;
+  min-width: 0;
   padding: 7px 10px;
   border-radius: 7px;
   border: 1px solid var(--border);
-  background: var(--sidebar-bg);
+  background: var(--paper);
   color: var(--ink);
   font-size: 13px;
   outline: none;
@@ -1242,7 +1274,178 @@ button {
 
 .cmdk-submit {
   width: auto;
-  padding: 7px 14px;
+  flex-shrink: 0;
+  padding: 7px 12px;
+  font-size: 12.5px;
+}
+
+/* Floating Cmd+F Find & Replace bar */
+.find-bar {
+  position: absolute;
+  top: 12px;
+  right: 18px;
+  z-index: 35;
+  width: min(410px, calc(100% - 36px));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 10px;
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.13),
+    0 2px 6px rgba(0, 0, 0, 0.06);
+  animation: cmdkPopIn 100ms ease-out;
+}
+
+:root[data-theme="dark"] .find-bar {
+  background: var(--surface);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.46),
+    0 2px 10px rgba(0, 0, 0, 0.25);
+}
+
+.find-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.find-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.find-expand-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.find-expand-spacer {
+  width: 22px;
+  flex-shrink: 0;
+}
+
+.find-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.find-input {
+  width: 100%;
+  min-width: 0;
+  padding: 5px 68px 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.find-input:focus {
+  border-color: var(--accent);
+}
+
+.find-input.is-error {
+  border-color: var(--del-ink);
+}
+
+.find-replace-input {
+  flex: 1;
+  padding-right: 8px;
+}
+
+.find-toggles {
+  position: absolute;
+  right: 4px;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.find-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.find-toggle-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.find-toggle-btn.is-on {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.find-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  min-width: 44px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.find-count.is-empty {
+  color: var(--del-ink);
+}
+
+.find-nav {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.find-action-btn {
+  flex-shrink: 0;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.cm-find-match {
+  background: rgba(217, 155, 38, 0.24);
+  border-radius: 2px;
+}
+
+.cm-find-match-active {
+  background: rgba(217, 130, 24, 0.52);
+  box-shadow: 0 0 0 1px rgba(184, 107, 26, 0.65);
+}
+
+:root[data-theme="dark"] .cm-find-match {
+  background: rgba(235, 174, 68, 0.22);
+}
+
+:root[data-theme="dark"] .cm-find-match-active {
+  background: rgba(235, 158, 52, 0.48);
+  box-shadow: 0 0 0 1px rgba(240, 178, 80, 0.72);
 }
 
 @keyframes spin {
@@ -1640,28 +1843,33 @@ button {
   height: 16px;
 }
 
-/* Inline live MDX component island inside CodeMirror 6 (borderless, sits directly on the page) */
+/* Inline live MDX component island inside CodeMirror 6 (borderless, sits directly on the page).
+   IMPORTANT: CodeMirror 6 measures block widget heights via getBoundingClientRect(), which
+   excludes vertical margins — so ALWAYS use padding (never vertical margin) on block widgets! */
 .cm-mdx-island {
   position: relative;
   display: block;
   margin: 0;
+  padding: 0 12px;
   background: transparent;
 }
 
 /* Match website Figure `my-10` (~40px) when combined with adjacent 16px blank line */
 .cm-mdx-island-figure {
-  margin: 20px 0;
+  margin: 0;
+  padding: 20px 12px;
 }
 
 /* Match website `<details>` `margin-top: 1rem` (already provided by adjacent 16px blank line) */
 .cm-mdx-island-details {
   margin: 0;
+  padding: 0 12px;
 }
 
 .cm-mdx-island-controls {
   position: absolute;
-  top: -22px;
-  right: 0;
+  top: -2px;
+  right: 12px;
   z-index: 2;
   display: inline-flex;
   align-items: center;
@@ -1697,7 +1905,6 @@ button {
   width: 100%;
   border: none;
   background: transparent;
-  transition: height 120ms ease;
 }
 
 /* Footnotes, Markdown Images, and Horizontal Rules in Live Preview */
@@ -1739,7 +1946,8 @@ button {
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin: 16px 0;
+  margin: 0;
+  padding: 16px 12px;
 }
 
 .cm-md-image {
@@ -1759,24 +1967,40 @@ button {
 
 .cm-md-hr {
   display: block;
-  height: 1px;
-  margin: 18px 0;
-  background: var(--border);
+  height: 37px;
+  margin: 0;
+  background: linear-gradient(
+    to bottom,
+    transparent 18px,
+    var(--border) 18px,
+    var(--border) 19px,
+    transparent 19px
+  );
 }
 
 /* Editorial Page Title & Frontmatter Header */
 .cm-page-header {
   position: relative;
   display: block;
-  padding-bottom: 18px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+  margin: 0;
+  padding: 0 12px 24px;
+}
+
+.cm-page-header::after {
+  content: "";
+  display: block;
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 10px;
+  height: 1px;
+  background: var(--border);
 }
 
 .cm-page-header-edit {
   position: absolute;
   top: 2px;
-  right: 0;
+  right: 12px;
   opacity: 0;
   transition: opacity 140ms ease;
   border: 1px solid var(--border);
@@ -1850,12 +2074,14 @@ button {
 .cm-md-table-wrap {
   position: relative;
   display: block;
-  margin: 12px 0;
+  margin: 0;
+  padding: 12px;
 }
 
 .cm-md-table-edit {
   position: absolute;
-  top: -22px;
+  top: 0;
+  right: 12px;
   right: 0;
   opacity: 0;
   transition: opacity 140ms ease;
@@ -2149,13 +2375,154 @@ button {
   color: var(--muted);
 }
 
-.chat-thinking {
-  display: inline-flex;
-  align-items: center;
+.activity-feed {
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+  padding: 6px 2px 4px;
+}
+
+.chat-thinking {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   font-size: 12px;
   color: var(--muted);
-  padding: 4px 2px;
+  padding: 2px 0;
+}
+
+.chat-thinking-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-thinking-timer {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 8px;
+  border-left: 1.5px solid var(--border);
+  margin-left: 5px;
+}
+
+.activity-list.is-compact {
+  margin-top: 5px;
+  margin-bottom: 8px;
+}
+
+.activity-step {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.activity-step-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.activity-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.75;
+}
+
+.activity-step.is-running .activity-step-label {
+  color: var(--ink);
+}
+
+.activity-step-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.activity-step.is-thinking .activity-step-label,
+.activity-step.is-status .activity-step-label {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+}
+
+.activity-step-spinner {
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.activity-step-done {
+  flex-shrink: 0;
+  color: var(--ins-ink);
+  opacity: 0.8;
+}
+
+.activity-step-detail {
+  padding-left: 17px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  opacity: 0.85;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.activity-step-detail.is-thought {
+  font-family: var(--font-sans);
+  font-style: italic;
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.activity-step-detail.is-thought.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.activity-history {
+  margin-bottom: 6px;
+}
+
+.activity-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 3px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.activity-history-toggle:hover {
+  background: var(--surface);
+  color: var(--ink);
 }
 
 /* Pending inline edits tray */

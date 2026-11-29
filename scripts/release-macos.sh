@@ -27,4 +27,11 @@ WRITER_NOTARY_PROFILE="$profile" bash scripts/notarise-dmg.sh "$dmg"
 release_dir="$target_dir/verified"
 mkdir -p "$release_dir"
 mv "$dmg" "$release_dir/$dmg_name"
+# Remove the intermediate .app bundle so macOS LaunchServices/Launchpad never shows duplicates.
+LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+for stray_app in "$target_dir"/aarch64-apple-darwin/release/bundle/macos/*.app; do
+  [[ -d "$stray_app" ]] || continue
+  "$LSREG" -u "$stray_app" 2>/dev/null || true
+  rm -rf "$stray_app"
+done
 printf 'Verified installer: %s\n' "$release_dir/$dmg_name"

@@ -127,6 +127,16 @@ export interface FileChangeEvent {
   kind: string;
 }
 
+export type LlmActivityKind = "thinking" | "tool" | "command" | "status";
+
+export interface LlmActivityEvent {
+  id: string;
+  kind: LlmActivityKind;
+  label: string;
+  detail?: string | null;
+  status: "running" | "done";
+}
+
 export type EditMode =
   | "proofread"
   | "tighten"
@@ -243,6 +253,7 @@ export interface ChatThreadItem {
   meta?: string | null;
   pinned?: boolean;
   hidden?: boolean;
+  activity?: LlmActivityEvent[];
 }
 
 export interface ChatThread {

@@ -1,6 +1,6 @@
 {
   "name": "writer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -14,7 +14,7 @@
     "tauri:build": "tauri build",
     "tauri:dmg": "tauri build --bundles dmg",
     "release:macos": "bash scripts/release-macos.sh",
-    "install:app": "tauri build --bundles app && touch src-tauri/target/.metadata_never_index && rm -rf /Applications/Writer.app && mv src-tauri/target/release/bundle/macos/Writer.app /Applications/Writer.app"
+    "install:app": "tauri build --bundles app && touch src-tauri/target/.metadata_never_index && rm -rf /Applications/Writer.app && mv src-tauri/target/release/bundle/macos/Writer.app /Applications/Writer.app && bash -c 'LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister; find src-tauri/target -maxdepth 5 -name \"*.app\" -type d -print0 | while IFS= read -r -d \"\" app; do \"$LSREG\" -u \"$app\" 2>/dev/null || true; rm -rf \"$app\"; done; \"$LSREG\" -f /Applications/Writer.app 2>/dev/null || true'"
   },
   "dependencies": {
     "@codemirror/commands": "^6.8",

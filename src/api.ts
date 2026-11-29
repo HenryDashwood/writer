@@ -13,6 +13,7 @@ import type {
   EditPassResponse,
   FileChangeEvent,
   FileNode,
+  LlmActivityEvent,
   MdxServerInfo,
   MutationResult,
   PangramCheckRequest,
@@ -332,4 +333,12 @@ export function onWorkspaceTreeChanged(
 
 export function onCheckForUpdates(handler: () => void): Promise<UnlistenFn> {
   return listen("check-for-updates", handler);
+}
+
+export function onLlmActivity(
+  handler: (event: LlmActivityEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<LlmActivityEvent>("llm-activity", (event) => {
+    handler(event.payload);
+  });
 }

@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::diff::{
@@ -298,6 +300,28 @@ pub struct RawModelOutput {
     pub comments: Vec<ProposedComment>,
 }
 
+/// Real-time progress event emitted over Tauri IPC (`llm-activity`) while a model
+/// is thinking, reading workspace files, searching, or running read-only commands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LlmActivityEvent {
+    pub id: String,
+    /// `"thinking" | "tool" | "command" | "status"`
+    pub kind: String,
+    pub label: String,
+    pub detail: Option<String>,
+    /// `"running" | "done"`
+    pub status: String,
+}
+
+/// Optional progress sink invoked synchronously as CLI streaming events arrive.
+pub type ActivityCallback = Arc<dyn Fn(LlmActivityEvent) + Send + Sync>;
+
+fn emit_activity(cb: &Option<ActivityCallback>, event: LlmActivityEvent) {
+    if let Some(sink) = cb {
+        sink(event);
+    }
+}
+
 /// Trait implemented by every LLM backend so prompts, multi-turn history,
 /// schema validation, and Rust diff guardrails are shared identically across providers.
 pub trait EditProvider: Send + Sync {
@@ -309,6 +333,7 @@ pub trait EditProvider: Send + Sync {
         model: &'a str,
         effort: EffortLevel,
         workspace_root: Option<&'a Path>,
+        on_activity: Option<ActivityCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<RawModelOutput, String>> + Send + 'a>>;
 }
 
@@ -743,7 +768,10 @@ fn format_standalone_cli_prompt(
 
 /// Executes a multi-turn chat or editorial pass and validates every edit & comment
 /// through Rust's anchor resolver, MDX span guardrails, and word-level prose diff engine.
-pub async fn run_chat_turn(req: ChatTurnRequest) -> Result<ChatTurnResponse, String> {
+pub async fn run_chat_turn(
+    req: ChatTurnRequest,
+    on_activity: Option<ActivityCallback>,
+) -> Result<ChatTurnResponse, String> {
     let started = Instant::now();
 
     let selection_bytes = req.selection_utf16.and_then(|(u_start, u_end)| {
@@ -830,6 +858,7 @@ pub async fn run_chat_turn(req: ChatTurnRequest) -> Result<ChatTurnResponse, Str
             &model_used,
             effort,
             workspace_dir.as_deref(),
+            on_activity,
         )
         .await?;
 
@@ -873,26 +902,29 @@ pub async fn run_edit_pass(req: EditPassRequest) -> Result<EditPassResponse, Str
         EditMode::Custom => "Edit the selected passage.".to_string(),
     });
 
-    let res = run_chat_turn(ChatTurnRequest {
-        content: req.content,
-        messages: vec![ChatMessage {
-            role: ChatRole::User,
-            content: prompt,
-        }],
-        mode: Some(req.mode),
-        chat_mode: ChatMode::Standard,
-        pinned_context: Vec::new(),
-        skill: None,
-        prompt_config: None,
-        selection_utf16: req.selection_utf16,
-        workspace_root: None,
-        active_file_path: None,
-        writer_guide: req.writer_guide,
-        provider: req.provider,
-        model: req.model,
-        effort: None,
-        api_key: req.api_key,
-    })
+    let res = run_chat_turn(
+        ChatTurnRequest {
+            content: req.content,
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: prompt,
+            }],
+            mode: Some(req.mode),
+            chat_mode: ChatMode::Standard,
+            pinned_context: Vec::new(),
+            skill: None,
+            prompt_config: None,
+            selection_utf16: req.selection_utf16,
+            workspace_root: None,
+            active_file_path: None,
+            writer_guide: req.writer_guide,
+            provider: req.provider,
+            model: req.model,
+            effort: None,
+            api_key: req.api_key,
+        },
+        None,
+    )
     .await?;
 
     Ok(EditPassResponse {
@@ -915,7 +947,485 @@ fn resolve_anthropic_model_id(requested: Option<&str>) -> String {
     }
 }
 
-/// Provider 1: invokes the locally authenticated `claude` CLI in non-interactive JSON mode.
+fn relativize_display_path(raw: &str, workspace_root: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if let Some(root) = workspace_root {
+        let root_str = root.to_string_lossy();
+        if let Some(rest) = trimmed.strip_prefix(root_str.as_ref()) {
+            let rel = rest.trim_start_matches('/');
+            if !rel.is_empty() {
+                return rel.to_string();
+            }
+        }
+    }
+    // Keep the last 3 path segments for long absolute paths outside workspace root.
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() > 3 && trimmed.starts_with('/') {
+        parts[parts.len() - 3..].join("/")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clip_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut iter = collapsed.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn clean_shell_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "zsh -lc ",
+        "bash -lc ",
+        "/bin/sh -c ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let unquoted = rest
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(rest);
+            return unquoted.replace("\\\"", "\"");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn first_param_str<'a>(params: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {
+    let obj = params?.as_object()?;
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn format_tool_activity(
+    tool_name: &str,
+    params: Option<&Value>,
+    workspace_root: Option<&Path>,
+) -> (String, String) {
+    let lower = tool_name.to_ascii_lowercase();
+    match lower.as_str() {
+        "read" | "read_file" | "view_file" => {
+            let path = first_param_str(params, &["file_path", "Path", "AbsolutePath", "path"])
+                .map(|p| relativize_display_path(p, workspace_root));
+            let label = match path {
+                Some(p) => format!("Read {p}"),
+                None => "Read file".to_string(),
+            };
+            ("tool".to_string(), label)
+        }
+        "grep" | "grep_search" => {
+            let query = first_param_str(params, &["pattern", "Query", "query"]);
+            let label = match query {
+                Some(q) => format!("Search “{}”", clip_preview(q, 48)),
+                None => "Search workspace".to_string(),
+            };
+            ("tool".to_string(), label)
+        }
+        "glob" | "find_by_name" => {
+            let pat = first_param_str(params, &["pattern", "Pattern", "SearchDirectory"]);
+            let label = match pat {
+                Some(p) => format!("Find {}", clip_preview(p, 48)),
+                None => "Find files".to_string(),
+            };
+            ("tool".to_string(), label)
+        }
+        "list_dir" => {
+            let dir = first_param_str(params, &["DirectoryPath", "path"])
+                .map(|p| relativize_display_path(p, workspace_root));
+            let label = match dir {
+                Some(d) => format!("List {d}"),
+                None => "List directory".to_string(),
+            };
+            ("tool".to_string(), label)
+        }
+        "search_web" | "websearch" => {
+            let q = first_param_str(params, &["query", "Query"]);
+            let label = match q {
+                Some(q) => format!("Web search “{}”", clip_preview(q, 48)),
+                None => "Web search".to_string(),
+            };
+            ("tool".to_string(), label)
+        }
+        "run_command" | "bash" => {
+            let summary = first_param_str(params, &["toolSummary", "description"]);
+            let cmd = first_param_str(params, &["CommandLine", "command"]);
+            let label = match (summary, cmd) {
+                (Some(s), _) => s.to_string(),
+                (None, Some(c)) => format!("Run {}", clip_preview(&clean_shell_command(c), 56)),
+                (None, None) => "Run command".to_string(),
+            };
+            ("command".to_string(), label)
+        }
+        "structuredoutput" => ("status".to_string(), "Formatting response".to_string()),
+        _ => ("tool".to_string(), tool_name.to_string()),
+    }
+}
+
+/// Parses one NDJSON line from `claude -p --output-format stream-json --verbose`.
+/// Returns `(emitted_activity_events, optional_final_result_line)`.
+pub fn parse_claude_stream_line(
+    line: &str,
+    workspace_root: Option<&Path>,
+    active_tools: &mut HashMap<String, (String, String)>,
+) -> (Vec<LlmActivityEvent>, Option<String>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return (Vec::new(), None);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (Vec::new(), None);
+    };
+
+    let mut events = Vec::new();
+    match val.get("type").and_then(Value::as_str) {
+        Some("assistant") => {
+            let msg_id = val
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .or_else(|| val.get("uuid").and_then(Value::as_str))
+                .unwrap_or("msg");
+            if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                for (idx, block) in blocks.iter().enumerate() {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("thinking") => {
+                            if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
+                                let clean = thinking.trim();
+                                if !clean.is_empty() {
+                                    events.push(LlmActivityEvent {
+                                        id: format!("claude-think-{msg_id}-{idx}"),
+                                        kind: "thinking".to_string(),
+                                        label: "Thinking".to_string(),
+                                        detail: Some(clean.to_string()),
+                                        status: "done".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                let clean = text.trim();
+                                if !clean.is_empty() && !clean.starts_with('{') {
+                                    events.push(LlmActivityEvent {
+                                        id: format!("claude-text-{msg_id}-{idx}"),
+                                        kind: "status".to_string(),
+                                        label: clip_preview(clean, 96),
+                                        detail: None,
+                                        status: "done".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
+                            let tool_id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("claude-tool-{msg_id}-{idx}"));
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("Tool");
+                            let (kind, label) =
+                                format_tool_activity(name, block.get("input"), workspace_root);
+                            active_tools.insert(tool_id.clone(), (kind.clone(), label.clone()));
+                            events.push(LlmActivityEvent {
+                                id: tool_id,
+                                kind,
+                                label,
+                                detail: None,
+                                status: "running".to_string(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (events, None)
+        }
+        Some("user") => {
+            let num_lines = val
+                .pointer("/tool_use_result/file/numLines")
+                .and_then(Value::as_u64)
+                .map(|n| format!("{n} lines"));
+            if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        if let Some(tool_id) = block.get("tool_use_id").and_then(Value::as_str) {
+                            if let Some((kind, label)) = active_tools.get(tool_id).cloned() {
+                                events.push(LlmActivityEvent {
+                                    id: tool_id.to_string(),
+                                    kind,
+                                    label,
+                                    detail: num_lines.clone(),
+                                    status: "done".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            (events, None)
+        }
+        Some("result") => (events, Some(trimmed.to_string())),
+        _ => (events, None),
+    }
+}
+
+/// Parses one NDJSON line from `agy --output-format stream-json`.
+/// Returns `(emitted_activity_events, optional_result_payload)`.
+pub fn parse_agy_stream_line(
+    line: &str,
+    workspace_root: Option<&Path>,
+    thinking_bufs: &mut HashMap<u64, String>,
+) -> (Vec<LlmActivityEvent>, Option<Value>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return (Vec::new(), None);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (Vec::new(), None);
+    };
+
+    let mut events = Vec::new();
+    match val.get("event").and_then(Value::as_str) {
+        Some("step_update") => {
+            let Some(step) = val.get("step_update") else {
+                return (events, None);
+            };
+            let idx = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+            let state = step.get("state").and_then(Value::as_str).unwrap_or("");
+            let is_done = state.eq_ignore_ascii_case("DONE");
+            let status = if is_done { "done" } else { "running" }.to_string();
+
+            match step.get("step_type").and_then(Value::as_str) {
+                Some("tool") => {
+                    let tool_name = step
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| step.pointer("/tool_info/name").and_then(Value::as_str))
+                        .unwrap_or("tool");
+                    let params = step.pointer("/tool_info/parameters");
+                    let (kind, label) = format_tool_activity(tool_name, params, workspace_root);
+                    let detail = if is_done {
+                        step.pointer("/tool_info/output")
+                            .and_then(Value::as_str)
+                            .map(|s| clip_preview(s, 80))
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
+                    events.push(LlmActivityEvent {
+                        id: format!("agy-step-{idx}"),
+                        kind,
+                        label,
+                        detail,
+                        status,
+                    });
+                }
+                Some("agent_response") => {
+                    let think_chunk = step
+                        .get("thinking_delta")
+                        .or_else(|| step.get("thinking"))
+                        .and_then(Value::as_str);
+                    if let Some(chunk) = think_chunk {
+                        let buf = thinking_bufs.entry(idx).or_default();
+                        buf.push_str(chunk);
+                        let clean = buf.trim();
+                        if !clean.is_empty() {
+                            events.push(LlmActivityEvent {
+                                id: format!("agy-think-{idx}"),
+                                kind: "thinking".to_string(),
+                                label: "Thinking".to_string(),
+                                detail: Some(clean.to_string()),
+                                status: status.clone(),
+                            });
+                        }
+                    } else if is_done {
+                        if let Some(buf) = thinking_bufs.get(&idx) {
+                            let clean = buf.trim();
+                            if !clean.is_empty() {
+                                events.push(LlmActivityEvent {
+                                    id: format!("agy-think-{idx}"),
+                                    kind: "thinking".to_string(),
+                                    label: "Thinking".to_string(),
+                                    detail: Some(clean.to_string()),
+                                    status: "done".to_string(),
+                                });
+                            }
+                        } else if let Some(think_tokens) =
+                            step.pointer("/usage/thinking_tokens").and_then(Value::as_u64)
+                        {
+                            if think_tokens > 0 {
+                                let dur = step
+                                    .get("duration_seconds")
+                                    .and_then(Value::as_f64)
+                                    .map(|s| format!("Reasoned ({s:.1}s)"))
+                                    .unwrap_or_else(|| "Reasoned".to_string());
+                                events.push(LlmActivityEvent {
+                                    id: format!("agy-think-{idx}"),
+                                    kind: "thinking".to_string(),
+                                    label: dur,
+                                    detail: Some(format!("{think_tokens} thinking tokens")),
+                                    status: "done".to_string(),
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(text) = step.get("text_delta").and_then(Value::as_str) {
+                        if text.trim_start().starts_with('{') {
+                            events.push(LlmActivityEvent {
+                                id: format!("agy-format-{idx}"),
+                                kind: "status".to_string(),
+                                label: "Formatting response".to_string(),
+                                detail: None,
+                                status,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (events, None)
+        }
+        Some("result") => (events, val.get("result").cloned()),
+        _ => (events, None),
+    }
+}
+
+/// Parses one JSONL line from `codex exec --json`.
+pub fn parse_codex_stream_line(line: &str, workspace_root: Option<&Path>) -> Vec<LlmActivityEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+
+    let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+    if event_type != "item.started" && event_type != "item.completed" {
+        return Vec::new();
+    }
+    let Some(item) = val.get("item") else {
+        return Vec::new();
+    };
+    let item_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("codex-item")
+        .to_string();
+    let status = if event_type == "item.completed" {
+        "done"
+    } else {
+        "running"
+    }
+    .to_string();
+
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") => {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(reasoning) = text {
+                vec![LlmActivityEvent {
+                    id: item_id,
+                    kind: "thinking".to_string(),
+                    label: "Reasoning".to_string(),
+                    detail: Some(reasoning.to_string()),
+                    status,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        Some("command_execution") => {
+            let cmd = item
+                .get("command")
+                .and_then(Value::as_str)
+                .map(clean_shell_command)
+                .unwrap_or_else(|| "command".to_string());
+            let detail = if status == "done" {
+                item.get("aggregated_output")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_preview(s, 72))
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            vec![LlmActivityEvent {
+                id: item_id,
+                kind: "command".to_string(),
+                label: format!("Run {}", clip_preview(&cmd, 64)),
+                detail,
+                status,
+            }]
+        }
+        Some("agent_message") => {
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() || text.starts_with('{') {
+                return Vec::new();
+            }
+            vec![LlmActivityEvent {
+                id: item_id,
+                kind: "status".to_string(),
+                label: clip_preview(text, 96),
+                detail: None,
+                status: "done".to_string(),
+            }]
+        }
+        Some("mcp_tool_call") => {
+            let tool = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let (kind, label) = format_tool_activity(tool, item.get("arguments"), workspace_root);
+            vec![LlmActivityEvent {
+                id: item_id,
+                kind,
+                label,
+                detail: None,
+                status,
+            }]
+        }
+        Some("web_search") => {
+            let q = item.get("query").and_then(Value::as_str).unwrap_or("");
+            let label = if q.is_empty() {
+                "Web search".to_string()
+            } else {
+                format!("Web search “{}”", clip_preview(q, 48))
+            };
+            vec![LlmActivityEvent {
+                id: item_id,
+                kind: "tool".to_string(),
+                label,
+                detail: None,
+                status,
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Provider 1: invokes the locally authenticated `claude` CLI in streaming NDJSON mode.
 pub struct ClaudeCliProvider {
     pub binary: PathBuf,
 }
@@ -932,6 +1442,7 @@ impl EditProvider for ClaudeCliProvider {
         model: &'a str,
         effort: EffortLevel,
         workspace_root: Option<&'a Path>,
+        on_activity: Option<ActivityCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<RawModelOutput, String>> + Send + 'a>> {
         Box::pin(async move {
             let schema_str = turn_response_schema().to_string();
@@ -947,7 +1458,8 @@ impl EditProvider for ClaudeCliProvider {
                 .args([
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--json-schema",
                 &schema_str,
                 "--model",
@@ -983,24 +1495,56 @@ impl EditProvider for ClaudeCliProvider {
                     .map_err(|err| format!("Failed to write prompt to claude CLI: {err}"))?;
             }
 
-            let output = child
-                .wait_with_output()
+            let stderr_task = child.stderr.take().map(|mut err_pipe| {
+                tokio::spawn(async move {
+                    let mut buf = String::new();
+                    let _ = err_pipe.read_to_string(&mut buf).await;
+                    buf
+                })
+            });
+
+            let mut final_result_line: Option<String> = None;
+            let mut raw_stdout = String::new();
+            let mut active_tools: HashMap<String, (String, String)> = HashMap::new();
+
+            if let Some(stdout) = child.stdout.take() {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (events, result_line) =
+                        parse_claude_stream_line(&line, workspace_root, &mut active_tools);
+                    for ev in events {
+                        emit_activity(&on_activity, ev);
+                    }
+                    if let Some(res) = result_line {
+                        final_result_line = Some(res);
+                    }
+                    raw_stdout.push_str(&line);
+                    raw_stdout.push('\n');
+                }
+            }
+
+            let status = child
+                .wait()
                 .await
                 .map_err(|err| format!("Failed waiting for claude CLI: {err}"))?;
+            let stderr = match stderr_task {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            if !output.status.success() {
+            if !status.success() {
                 let detail = if !stderr.trim().is_empty() {
                     stderr.trim()
+                } else if let Some(ref res) = final_result_line {
+                    res.trim()
                 } else {
-                    stdout.trim()
+                    raw_stdout.trim()
                 };
                 return Err(format!("claude CLI failed: {detail}"));
             }
 
-            parse_claude_cli_output(&stdout)
+            let payload = final_result_line.as_deref().unwrap_or(&raw_stdout);
+            parse_claude_cli_output(payload)
         })
     }
 }
@@ -1066,8 +1610,19 @@ impl EditProvider for AnthropicApiProvider {
         model: &'a str,
         effort: EffortLevel,
         _workspace_root: Option<&'a Path>,
+        on_activity: Option<ActivityCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<RawModelOutput, String>> + Send + 'a>> {
         Box::pin(async move {
+            emit_activity(
+                &on_activity,
+                LlmActivityEvent {
+                    id: "anthropic-api".to_string(),
+                    kind: "status".to_string(),
+                    label: format!("Contacting Anthropic ({model})"),
+                    detail: None,
+                    status: "running".to_string(),
+                },
+            );
             let client = reqwest::Client::new();
             let api_messages: Vec<Value> = messages
                 .iter()
@@ -1147,7 +1702,7 @@ pub fn parse_anthropic_api_output(payload: &Value) -> Result<RawModelOutput, Str
     Err("Anthropic response did not include a `submit_turn` tool call".to_string())
 }
 
-/// Provider 3: invokes the locally authenticated Antigravity CLI (`agy`) in print JSON mode.
+/// Provider 3: invokes the locally authenticated Antigravity CLI (`agy`) in streaming NDJSON mode.
 pub struct AgyCliProvider {
     pub binary: PathBuf,
 }
@@ -1164,6 +1719,7 @@ impl EditProvider for AgyCliProvider {
         model: &'a str,
         effort: EffortLevel,
         workspace_root: Option<&'a Path>,
+        on_activity: Option<ActivityCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<RawModelOutput, String>> + Send + 'a>> {
         Box::pin(async move {
             let schema_str = turn_response_schema().to_string();
@@ -1181,7 +1737,7 @@ impl EditProvider for AgyCliProvider {
             cmd.env("PATH", augmented_gui_path())
                 .args([
                 "--output-format",
-                "json",
+                "stream-json",
                 "--json-schema",
                 &schema_str,
                 "--model",
@@ -1198,16 +1754,54 @@ impl EditProvider for AgyCliProvider {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 
-            let output = cmd
-                .output()
-                .await
+            let mut child = cmd
+                .spawn()
                 .map_err(|err| format!("Failed to start agy CLI: {err}"))?;
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr_task = child.stderr.take().map(|mut err_pipe| {
+                tokio::spawn(async move {
+                    let mut buf = String::new();
+                    let _ = err_pipe.read_to_string(&mut buf).await;
+                    buf
+                })
+            });
 
-            if !output.status.success() {
-                if let Err(parsed_err) = parse_agy_cli_output(&stdout) {
+            let mut result_envelope: Option<Value> = None;
+            let mut raw_stdout = String::new();
+            let mut thinking_bufs: HashMap<u64, String> = HashMap::new();
+
+            if let Some(stdout) = child.stdout.take() {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (events, res) =
+                        parse_agy_stream_line(&line, workspace_root, &mut thinking_bufs);
+                    for ev in events {
+                        emit_activity(&on_activity, ev);
+                    }
+                    if let Some(payload) = res {
+                        result_envelope = Some(payload);
+                    }
+                    raw_stdout.push_str(&line);
+                    raw_stdout.push('\n');
+                }
+            }
+
+            let status = child
+                .wait()
+                .await
+                .map_err(|err| format!("Failed waiting for agy CLI: {err}"))?;
+            let stderr = match stderr_task {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
+
+            if !status.success() {
+                if let Some(env) = result_envelope {
+                    if let Err(parsed_err) = parse_agy_envelope(env) {
+                        return Err(parsed_err);
+                    }
+                }
+                if let Err(parsed_err) = parse_agy_cli_output(&raw_stdout) {
                     if !parsed_err.starts_with("Invalid JSON") {
                         return Err(parsed_err);
                     }
@@ -1215,12 +1809,16 @@ impl EditProvider for AgyCliProvider {
                 let detail = if !stderr.trim().is_empty() {
                     stderr.trim()
                 } else {
-                    stdout.trim()
+                    raw_stdout.trim()
                 };
                 return Err(format!("agy CLI failed: {detail}"));
             }
 
-            parse_agy_cli_output(&stdout)
+            if let Some(env) = result_envelope {
+                parse_agy_envelope(env)
+            } else {
+                parse_agy_cli_output(&raw_stdout)
+            }
         })
     }
 }
@@ -1244,6 +1842,16 @@ pub fn parse_agy_cli_output(stdout: &str) -> Result<RawModelOutput, String> {
     let envelope: Value = serde_json::from_str(json_slice)
         .map_err(|err| format!("Invalid JSON from agy CLI: {err}"))?;
 
+    // Unwrap `{"event":"result","result":{...}}` if a stream-json result line was passed directly.
+    let inner = if envelope.get("event").and_then(Value::as_str) == Some("result") {
+        envelope.get("result").cloned().unwrap_or(envelope)
+    } else {
+        envelope
+    };
+    parse_agy_envelope(inner)
+}
+
+fn parse_agy_envelope(envelope: Value) -> Result<RawModelOutput, String> {
     if envelope
         .get("status")
         .and_then(Value::as_str)
@@ -1299,6 +1907,7 @@ impl EditProvider for CodexCliProvider {
         model: &'a str,
         effort: EffortLevel,
         workspace_root: Option<&'a Path>,
+        on_activity: Option<ActivityCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<RawModelOutput, String>> + Send + 'a>> {
         Box::pin(async move {
             let stamp = SystemTime::now()
@@ -1325,6 +1934,7 @@ impl EditProvider for CodexCliProvider {
             cmd.env("PATH", augmented_gui_path())
                 .args([
                 "exec",
+                "--json",
                 "--model",
                 model,
                 "--sandbox",
@@ -1358,26 +1968,47 @@ impl EditProvider for CodexCliProvider {
                     .map_err(|err| format!("Failed to write prompt to codex CLI: {err}"))?;
             }
 
-            let output = child
-                .wait_with_output()
+            let stderr_task = child.stderr.take().map(|mut err_pipe| {
+                tokio::spawn(async move {
+                    let mut buf = String::new();
+                    let _ = err_pipe.read_to_string(&mut buf).await;
+                    buf
+                })
+            });
+
+            let mut raw_stdout = String::new();
+            if let Some(stdout) = child.stdout.take() {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    for ev in parse_codex_stream_line(&line, workspace_root) {
+                        emit_activity(&on_activity, ev);
+                    }
+                    raw_stdout.push_str(&line);
+                    raw_stdout.push('\n');
+                }
+            }
+
+            let status = child
+                .wait()
                 .await
                 .map_err(|err| format!("Failed waiting for codex CLI: {err}"))?;
+            let stderr = match stderr_task {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
 
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            if !output.status.success() {
+            if !status.success() {
                 let detail = if !stderr.trim().is_empty() {
                     stderr.trim()
                 } else {
-                    stdout.trim()
+                    raw_stdout.trim()
                 };
                 return Err(format!("codex CLI failed: {detail}"));
             }
 
             let raw_last_msg = tokio::fs::read_to_string(&out_guard.0)
                 .await
-                .unwrap_or_else(|_| stdout.to_string());
+                .unwrap_or(raw_stdout);
 
             parse_codex_cli_output(&raw_last_msg)
         })
@@ -1569,5 +2200,60 @@ mod tests {
         let edit_props = edit_item["properties"].as_object().unwrap();
         let edit_req = edit_item["required"].as_array().unwrap();
         assert_eq!(edit_props.len(), edit_req.len());
+    }
+
+    #[test]
+    fn parses_streaming_activity_from_claude_agy_and_codex() {
+        let ws = Path::new("/Users/henry/site");
+
+        // Claude stream: thinking + Read tool_use -> tool_result -> final result
+        let mut active_tools = HashMap::new();
+        let claude_assistant = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"Check the diagram code."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/Users/henry/site/src/_components/Loop.tsx"}}]}}"#;
+        let (evs, res) = parse_claude_stream_line(claude_assistant, Some(ws), &mut active_tools);
+        assert!(res.is_none());
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].kind, "thinking");
+        assert_eq!(evs[0].detail.as_deref(), Some("Check the diagram code."));
+        assert_eq!(evs[1].label, "Read src/_components/Loop.tsx");
+        assert_eq!(evs[1].status, "running");
+
+        let claude_result_msg = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]},"tool_use_result":{"file":{"numLines":42}}}"#;
+        let (evs, _) = parse_claude_stream_line(claude_result_msg, Some(ws), &mut active_tools);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].status, "done");
+        assert_eq!(evs[0].detail.as_deref(), Some("42 lines"));
+
+        // Agy stream: tool active -> tool done -> thinking tokens -> final result
+        let mut think_bufs = HashMap::new();
+        let agy_tool = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/Users/henry/site/package.json"}}}}"#;
+        let (evs, res) = parse_agy_stream_line(agy_tool, Some(ws), &mut think_bufs);
+        assert!(res.is_none());
+        assert_eq!(evs[0].label, "Read package.json");
+        assert_eq!(evs[0].status, "running");
+
+        let agy_done = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/Users/henry/site/package.json"},"output":"56 lines, 2158 bytes"}}}"#;
+        let (evs, _) = parse_agy_stream_line(agy_done, Some(ws), &mut think_bufs);
+        assert_eq!(evs[0].status, "done");
+        assert_eq!(evs[0].detail.as_deref(), Some("56 lines, 2158 bytes"));
+
+        let agy_final = r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"reply":"Done.","edits":[],"comments":[]}}}"#;
+        let (_, res) = parse_agy_stream_line(agy_final, Some(ws), &mut think_bufs);
+        let parsed = parse_agy_envelope(res.unwrap()).unwrap();
+        assert_eq!(parsed.reply, "Done.");
+
+        // Codex stream: reasoning + command_execution + ignore deprecation errors
+        let codex_reason = r#"{"type":"item.completed","item":{"id":"i1","type":"reasoning","text":"Inspecting GriffinLimLoop.tsx"}}"#;
+        let evs = parse_codex_stream_line(codex_reason, Some(ws));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "thinking");
+
+        let codex_cmd = r#"{"type":"item.started","item":{"id":"i2","type":"command_execution","command":"/bin/zsh -lc \"rg GriffinLim src/\""}}"#;
+        let evs = parse_codex_stream_line(codex_cmd, Some(ws));
+        assert_eq!(evs[0].kind, "command");
+        assert_eq!(evs[0].label, "Run rg GriffinLim src/");
+        assert_eq!(evs[0].status, "running");
+
+        let codex_warn = r#"{"type":"item.completed","item":{"id":"i0","type":"error","message":"deprecated warning"}}"#;
+        assert!(parse_codex_stream_line(codex_warn, Some(ws)).is_empty());
     }
 }

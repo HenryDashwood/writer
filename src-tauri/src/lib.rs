@@ -11,12 +11,9 @@ pub mod workspace;
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 #[cfg(target_os = "macos")]
-use tauri::{
-    menu::{Menu, MenuItem, MenuItemKind},
-    Emitter,
-};
+use tauri::menu::{Menu, MenuItem, MenuItemKind};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::diff::{DiffResolution, ProposedEdit, ResolveOptions};
@@ -377,7 +374,11 @@ async fn run_chat_turn(
             request.api_key = Some(saved_key);
         }
     }
-    llm::run_chat_turn(request).await
+    let app_for_stream = app.clone();
+    let on_activity: llm::ActivityCallback = std::sync::Arc::new(move |event| {
+        let _ = app_for_stream.emit("llm-activity", event);
+    });
+    llm::run_chat_turn(request, Some(on_activity)).await
 }
 
 #[tauri::command]
