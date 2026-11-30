@@ -139,6 +139,20 @@ function detectProject(filePath: string): ProjectInfo {
   };
 }
 
+function readDirEntriesSafe(dir: string): string[] | null {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a module path with TypeScript/JavaScript extensions, preferring
+ * exact-case filename matches before falling back to case-insensitive matches.
+ * This prevents macOS's case-insensitive APFS from resolving `./spectrogram`
+ * to `Spectrogram.tsx` when an exact-case `spectrogram.ts` exists alongside it.
+ */
 function resolveWithExtensions(basePath: string): string | null {
   const candidates = [
     basePath,
@@ -147,14 +161,50 @@ function resolveWithExtensions(basePath: string): string | null {
     `${basePath}.jsx`,
     `${basePath}.js`,
     `${basePath}.mjs`,
+    `${basePath}.cjs`,
+    `${basePath}.json`,
     path.join(basePath, "index.tsx"),
     path.join(basePath, "index.ts"),
     path.join(basePath, "index.jsx"),
     path.join(basePath, "index.js"),
   ];
+
+  const dirCache = new Map<string, string[] | null>();
+  const getEntries = (dir: string) => {
+    if (!dirCache.has(dir)) {
+      dirCache.set(dir, readDirEntriesSafe(dir));
+    }
+    return dirCache.get(dir) ?? null;
+  };
+
+  // Pass 1: exact-case match on disk
   for (const c of candidates) {
-    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    const dir = path.dirname(c);
+    const base = path.basename(c);
+    const entries = getEntries(dir);
+    if (!entries || !entries.includes(base)) continue;
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch {
+      // ignore
+    }
   }
+
+  // Pass 2: case-insensitive fallback (returning canonical on-disk casing)
+  for (const c of candidates) {
+    const dir = path.dirname(c);
+    const lowerBase = path.basename(c).toLowerCase();
+    const entries = getEntries(dir);
+    const matched = entries?.find((e) => e.toLowerCase() === lowerBase);
+    if (!matched) continue;
+    const realPath = path.join(dir, matched);
+    try {
+      if (fs.statSync(realPath).isFile()) return realPath;
+    } catch {
+      // ignore
+    }
+  }
+
   return null;
 }
 
@@ -389,7 +439,22 @@ function createBundlerPlugin(
         },
       );
 
-      // 4. tsconfig.json path aliases (e.g. `@/components/viz` -> `<root>/src/components/viz.tsx`)
+      // 4. Relative imports: prefer exact-case matches so macOS APFS never confuses
+      //    e.g. `./spectrogram` (`spectrogram.ts`) with sibling `Spectrogram.tsx`.
+      build.onResolve({ filter: /^\.\.?\// }, (args) => {
+        if (
+          !args.resolveDir ||
+          args.path.includes("?") ||
+          args.path.includes("#")
+        ) {
+          return undefined;
+        }
+        const candidate = path.resolve(args.resolveDir, args.path);
+        const resolved = resolveWithExtensions(candidate);
+        return resolved ? { path: resolved } : undefined;
+      });
+
+      // 5. tsconfig.json path aliases (e.g. `@/components/viz` -> `<root>/src/components/viz.tsx`)
       if (project.root && Object.keys(project.tsconfigPaths).length > 0) {
         build.onResolve({ filter: /^[^./]/ }, (args) => {
           for (const [pattern, targets] of Object.entries(project.tsconfigPaths)) {

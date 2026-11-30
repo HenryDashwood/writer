@@ -11,6 +11,7 @@ import type {
   DocumentThreadsFileWire,
   EditPassRequest,
   EditPassResponse,
+  ExternalOpenTarget,
   FileChangeEvent,
   FileNode,
   LlmActivityEvent,
@@ -162,6 +163,10 @@ export function revealInFinder(path: string): Promise<void> {
 
 export function openWithDefaultApp(path: string): Promise<void> {
   return invoke<void>("open_with_default_app", { path });
+}
+
+export function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>("open_external_url", { url });
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {
@@ -339,6 +344,22 @@ export function onLlmActivity(
   handler: (event: LlmActivityEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<LlmActivityEvent>("llm-activity", (event) => {
+    handler(event.payload);
+  });
+}
+
+export function takePendingOpenFiles(): Promise<string[]> {
+  return invoke<string[]>("take_pending_open_files");
+}
+
+export function resolveExternalPath(path: string): Promise<ExternalOpenTarget> {
+  return invoke<ExternalOpenTarget>("resolve_external_path", { path });
+}
+
+export function onOpenExternalFile(
+  handler: (path: string) => void,
+): Promise<UnlistenFn> {
+  return listen<string>("open-external-file", (event) => {
     handler(event.payload);
   });
 }

@@ -378,4 +378,10 @@ export interface MdxServerInfo {
   base_url: string;
 }
 
+export interface ExternalOpenTarget {
+  path: string;
+  is_dir: boolean;
+  workspace_root: string;
+}
+
 export type ViewMode = "write" | "split" | "preview";

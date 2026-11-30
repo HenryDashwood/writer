@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import type { FileNode, HeadingItem } from "../types";
+import { FileTypeIcon } from "./FileTypeIcon";
 
 export interface InlineCreateRequest {
   kind: "file" | "folder";
@@ -378,6 +379,11 @@ export function Sidebar({
               ) : (
                 <ChevronRight size={13} className="tree-chevron" />
               )}
+              {isExpanded ? (
+                <FolderOpen size={13} className="tree-icon tree-icon-folder is-open" />
+              ) : (
+                <Folder size={13} className="tree-icon tree-icon-folder" />
+              )}
               <span className="tree-label">{node.name}</span>
               <div
                 className="tree-row-actions"
@@ -471,7 +477,7 @@ export function Sidebar({
           onContextMenu={(e) => openContextMenu(e, node)}
           title={node.path}
         >
-          <FileText size={13} className="tree-icon" />
+          <FileTypeIcon name={node.name} />
           <span className="tree-label">{node.name}</span>
           <div
             className="tree-row-actions"

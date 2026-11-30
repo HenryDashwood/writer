@@ -10,6 +10,7 @@ import {
   Hexagon,
   Loader2,
   Moon,
+  MoveHorizontal,
   PanelLeft,
   PanelRight,
   RefreshCw,
@@ -36,6 +37,7 @@ import {
   moveEntry,
   onCheckForUpdates,
   onLlmActivity,
+  onOpenExternalFile,
   onWorkspaceFileChanged,
   onWorkspaceTreeChanged,
   openWithDefaultApp,
@@ -47,6 +49,7 @@ import {
   remapDocumentThreads,
   renameEntry,
   resetPromptConfig,
+  resolveExternalPath,
   revealInFinder,
   runChatTurn,
   runPangramCheck,
@@ -55,6 +58,7 @@ import {
   saveDocumentThreads,
   savePromptConfig,
   saveSkill,
+  takePendingOpenFiles,
   trashEntry,
 } from "./api";
 import { FindBar } from "./components/FindBar";
@@ -68,6 +72,7 @@ import {
   type SettingsSection,
 } from "./components/SettingsPage";
 import { Sidebar } from "./components/Sidebar";
+import { TabBar } from "./components/TabBar";
 import { useWriterUpdates, WriterUpdates } from "./components/WriterUpdates";
 import type { ActiveComment, DiffOverlayState } from "./editor/diffExtension";
 import type {
@@ -114,6 +119,44 @@ const EFFORT_STORAGE_KEY = "writer:effort";
 const CHAT_MODE_STORAGE_KEY = "writer:chat-mode";
 const LEFT_WIDTH_STORAGE_KEY = "writer:left-width";
 const RIGHT_WIDTH_STORAGE_KEY = "writer:right-width";
+const EDITOR_WIDTH_STORAGE_KEY = "writer:editor-width";
+const OPEN_TABS_STORAGE_PREFIX = "writer:open-tabs:";
+
+interface OpenTab {
+  path: string;
+  content: string;
+  outline: HeadingItem[];
+  metadata: PageMetadata | null;
+  wordCount: number;
+  writerGuide: string | null;
+  writerGuidePath: string | null;
+  dirty: boolean;
+  loaded: boolean;
+}
+
+function loadSavedTabPaths(workspace: string): string[] {
+  try {
+    const raw = localStorage.getItem(`${OPEN_TABS_STORAGE_PREFIX}${workspace}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((p): p is string => typeof p === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveTabPaths(workspace: string | null, tabs: OpenTab[]) {
+  if (!workspace) return;
+  try {
+    localStorage.setItem(
+      `${OPEN_TABS_STORAGE_PREFIX}${workspace}`,
+      JSON.stringify(tabs.map((t) => t.path)),
+    );
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 const DEFAULT_LEFT_WIDTH = 248;
 const MIN_LEFT_WIDTH = 180;
@@ -122,6 +165,18 @@ const MAX_LEFT_WIDTH = 480;
 const DEFAULT_RIGHT_WIDTH = 344;
 const MIN_RIGHT_WIDTH = 260;
 const MAX_RIGHT_WIDTH = 640;
+
+const DEFAULT_EDITOR_WIDTH_CH = 68;
+const MIN_EDITOR_WIDTH_CH = 50;
+const MAX_EDITOR_WIDTH_CH = 110;
+
+function loadEditorWidthCh(): number {
+  const raw = localStorage.getItem(EDITOR_WIDTH_STORAGE_KEY);
+  if (raw === "0") return 0; // 0 = Full width
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_EDITOR_WIDTH_CH;
+  return Math.max(MIN_EDITOR_WIDTH_CH, Math.min(MAX_EDITOR_WIDTH_CH, Math.round(parsed)));
+}
 
 function loadPanelWidth(key: string, fallback: number, min: number, max: number): number {
   const raw = Number(localStorage.getItem(key));
@@ -295,6 +350,11 @@ export default function App() {
       MAX_RIGHT_WIDTH,
     ),
   );
+  const [editorWidthCh, setEditorWidthCh] = useState<number>(() =>
+    loadEditorWidthCh(),
+  );
+  const [widthMenuOpen, setWidthMenuOpen] = useState(false);
+  const widthMenuRef = useRef<HTMLDivElement | null>(null);
   const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(
     null,
   );
@@ -306,6 +366,9 @@ export default function App() {
   const [showAllFiles, setShowAllFiles] = useState(true);
   const [createFileTrigger, setCreateFileTrigger] = useState(0);
   const [tree, setTree] = useState<FileNode[]>([]);
+  const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
+  const openTabsRef = useRef<OpenTab[]>([]);
+  openTabsRef.current = openTabs;
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [outline, setOutline] = useState<HeadingItem[]>([]);
   const [pageMetadata, setPageMetadata] = useState<PageMetadata | null>(null);
@@ -435,6 +498,7 @@ export default function App() {
   const diffHunkCountRef = useRef<number>(0);
   diffHunkCountRef.current = diffState.hunks.length;
   const savingRef = useRef<boolean>(false);
+  const hydratedWorkspaceRef = useRef<string | null>(null);
   const lastExternalDiskContentRef = useRef<string | null>(null);
   const dismissedExternalContentRef = useRef<string | null>(null);
 
@@ -519,6 +583,45 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(RIGHT_WIDTH_STORAGE_KEY, String(rightWidth));
   }, [rightWidth]);
+
+  useEffect(() => {
+    localStorage.setItem(EDITOR_WIDTH_STORAGE_KEY, String(editorWidthCh));
+  }, [editorWidthCh]);
+
+  useEffect(() => {
+    if (workspacePath && hydratedWorkspaceRef.current === workspacePath) {
+      saveTabPaths(workspacePath, openTabs);
+    }
+  }, [openTabs, workspacePath]);
+
+  // Keep inline find highlights & match count in sync when switching tabs while ⌘F is open.
+  useEffect(() => {
+    if (!activeFilePath) return;
+    if (findOpen) {
+      editorRef.current?.setFindOptions(findOptions);
+    }
+  }, [activeFilePath, findOpen, findOptions]);
+
+  useEffect(() => {
+    if (!widthMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        widthMenuRef.current &&
+        !widthMenuRef.current.contains(e.target as Node)
+      ) {
+        setWidthMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWidthMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [widthMenuOpen]);
 
   const startResize = useCallback(
     (side: "left" | "right", startX: number) => {
@@ -754,9 +857,16 @@ export default function App() {
   }, []);
 
   const loadWorkspace = useCallback(
-    async (path: string, includeAll = showAllFilesRef.current) => {
+    async (
+      path: string,
+      includeAll = showAllFilesRef.current,
+      opts?: { skipHydrationMark?: boolean },
+    ) => {
       try {
         const nodes = await openWorkspace(path, includeAll);
+        if (!opts?.skipHydrationMark) {
+          hydratedWorkspaceRef.current = path;
+        }
         setWorkspacePath(path);
         setTree(nodes);
         localStorage.setItem(WORKSPACE_STORAGE_KEY, path);
@@ -805,29 +915,164 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    const saved = localStorage.getItem(WORKSPACE_STORAGE_KEY);
-    if (!saved) return;
-    void loadWorkspace(saved).then(() => {
-      const lastFile = localStorage.getItem(LAST_FILE_STORAGE_KEY);
-      if (lastFile && lastFile.startsWith(saved)) {
-        void readDocument(lastFile, saved)
-          .then((doc) => {
-            setActiveFilePath(doc.path);
-            setOutline(doc.outline);
-            setPageMetadata(doc.metadata);
-            setWordCount(doc.word_count);
-            setWriterGuide(doc.writer_guide);
-            setWriterGuidePath(doc.writer_guide_path);
-            setDirty(false);
-            editorRef.current?.setDocument(doc.content, doc.path);
-          })
-          .catch(() => {
-            localStorage.removeItem(LAST_FILE_STORAGE_KEY);
-          });
+  const openExternalPath = useCallback(
+    async (rawPath: string) => {
+      try {
+        const target = await resolveExternalPath(rawPath);
+        const currentWs = workspacePathRef.current;
+        const insideCurrentWs =
+          Boolean(currentWs) &&
+          (target.path === currentWs || target.path.startsWith(`${currentWs}/`));
+
+        if (target.is_dir) {
+          await loadWorkspace(target.workspace_root);
+          return;
+        }
+
+        const effectiveWs = insideCurrentWs
+          ? currentWs!
+          : target.workspace_root;
+        if (!insideCurrentWs) {
+          await loadWorkspace(target.workspace_root);
+        }
+
+        const doc = await readDocument(target.path, effectiveWs);
+        const nextTab: OpenTab = {
+          path: doc.path,
+          content: doc.content,
+          outline: doc.outline,
+          metadata: doc.metadata,
+          wordCount: doc.word_count,
+          writerGuide: doc.writer_guide,
+          writerGuidePath: doc.writer_guide_path,
+          dirty: false,
+          loaded: true,
+        };
+        setOpenTabs((prev) => {
+          const exists = prev.some((t) => t.path === doc.path);
+          return exists
+            ? prev.map((t) => (t.path === doc.path ? nextTab : t))
+            : [...prev, nextTab];
+        });
+        setActiveFilePath(doc.path);
+        localStorage.setItem(LAST_FILE_STORAGE_KEY, doc.path);
+        setOutline(doc.outline);
+        setPageMetadata(doc.metadata);
+        setWordCount(doc.word_count);
+        setWriterGuide(doc.writer_guide);
+        setWriterGuidePath(doc.writer_guide_path);
+        setDirty(false);
+        setExternalChange(null);
+        lastExternalDiskContentRef.current = null;
+        dismissedExternalContentRef.current = null;
+        setRejectedEdits([]);
+        setPassError(null);
+        setActiveSelection(null);
+        setSettingsOpen(false);
+        editorRef.current?.setDocument(doc.content, doc.path);
+      } catch (err) {
+        setStatusMessage(`Could not open file: ${String(err)}`);
       }
-    });
-  }, [loadWorkspace]);
+    },
+    [loadWorkspace],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      // Check if Writer was launched via Finder "Open With → Writer" before restoring last session.
+      const pending = await takePendingOpenFiles().catch(() => [] as string[]);
+      if (cancelled) return;
+      if (pending.length > 0) {
+        for (const p of pending) {
+          await openExternalPath(p);
+        }
+        return;
+      }
+
+      const saved = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+      if (!saved) return;
+      const savedTabs = loadSavedTabPaths(saved).filter((p) =>
+        p.startsWith(saved),
+      );
+      await loadWorkspace(saved, showAllFilesRef.current, {
+        skipHydrationMark: true,
+      });
+      if (cancelled) return;
+
+      const lastFile = localStorage.getItem(LAST_FILE_STORAGE_KEY);
+      const targetFile =
+        lastFile && lastFile.startsWith(saved)
+          ? lastFile
+          : savedTabs[0] ?? null;
+
+      if (targetFile) {
+        try {
+          const doc = await readDocument(targetFile, saved);
+          if (cancelled) return;
+          const activeTab: OpenTab = {
+            path: doc.path,
+            content: doc.content,
+            outline: doc.outline,
+            metadata: doc.metadata,
+            wordCount: doc.word_count,
+            writerGuide: doc.writer_guide,
+            writerGuidePath: doc.writer_guide_path,
+            dirty: false,
+            loaded: true,
+          };
+          const mergedPaths = savedTabs.includes(doc.path)
+            ? savedTabs
+            : [...savedTabs, doc.path];
+          hydratedWorkspaceRef.current = saved;
+          setOpenTabs(
+            mergedPaths.map((p) =>
+              p === doc.path
+                ? activeTab
+                : {
+                    path: p,
+                    content: "",
+                    outline: [],
+                    metadata: null,
+                    wordCount: 0,
+                    writerGuide: null,
+                    writerGuidePath: null,
+                    dirty: false,
+                    loaded: false,
+                  },
+            ),
+          );
+          setActiveFilePath(doc.path);
+          setOutline(doc.outline);
+          setPageMetadata(doc.metadata);
+          setWordCount(doc.word_count);
+          setWriterGuide(doc.writer_guide);
+          setWriterGuidePath(doc.writer_guide_path);
+          setDirty(false);
+          editorRef.current?.setDocument(doc.content, doc.path);
+        } catch {
+          hydratedWorkspaceRef.current = saved;
+          localStorage.removeItem(LAST_FILE_STORAGE_KEY);
+        }
+      } else {
+        hydratedWorkspaceRef.current = saved;
+      }
+    })();
+
+    let unlistenExternal: (() => void) | null = null;
+    onOpenExternalFile((path) => {
+      void openExternalPath(path);
+    })
+      .then((fn) => {
+        unlistenExternal = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenExternal?.();
+    };
+  }, [loadWorkspace, openExternalPath]);
 
   const reconcileDiskChange = useCallback(async () => {
     const targetPath = activeFileRef.current;
@@ -854,6 +1099,23 @@ export default function App() {
         setWordCount(doc.word_count);
         setWriterGuide(doc.writer_guide);
         setWriterGuidePath(doc.writer_guide_path);
+        setOpenTabs((prev) =>
+          prev.map((t) =>
+            t.path === targetPath
+              ? {
+                  ...t,
+                  content: doc.content,
+                  outline: doc.outline,
+                  metadata: doc.metadata,
+                  wordCount: doc.word_count,
+                  writerGuide: doc.writer_guide,
+                  writerGuidePath: doc.writer_guide_path,
+                  dirty: false,
+                  loaded: true,
+                }
+              : t,
+          ),
+        );
         lastExternalDiskContentRef.current = null;
         dismissedExternalContentRef.current = null;
         setExternalChange(null);
@@ -973,10 +1235,77 @@ export default function App() {
     }
   }, [loadWorkspace]);
 
+  const snapshotActiveTab = useCallback(() => {
+    const currPath = activeFileRef.current;
+    if (!currPath || !editorRef.current) return;
+    const liveContent = editorRef.current.getContent();
+    setOpenTabs((prev) =>
+      prev.map((t) =>
+        t.path === currPath
+          ? {
+              ...t,
+              content: liveContent,
+              dirty: dirtyRef.current,
+              loaded: true,
+            }
+          : t,
+      ),
+    );
+  }, []);
+
   const handleSelectFile = useCallback(
-    async (path: string) => {
+    async (path: string, opts?: { forceReload?: boolean }) => {
+      if (path === activeFileRef.current && !opts?.forceReload) {
+        return;
+      }
+
+      snapshotActiveTab();
+
+      const existing = openTabsRef.current.find((t) => t.path === path);
+      if (existing && existing.loaded && !opts?.forceReload) {
+        setActiveFilePath(existing.path);
+        localStorage.setItem(LAST_FILE_STORAGE_KEY, existing.path);
+        setOutline(existing.outline);
+        setPageMetadata(existing.metadata);
+        setWordCount(existing.wordCount);
+        setWriterGuide(existing.writerGuide);
+        setWriterGuidePath(existing.writerGuidePath);
+        setDirty(existing.dirty);
+        setExternalChange(null);
+        lastExternalDiskContentRef.current = null;
+        dismissedExternalContentRef.current = null;
+        setRejectedEdits([]);
+        setPassError(null);
+        setActiveSelection(null);
+        setStatusMessage(null);
+        editorRef.current?.setDocument(existing.content, existing.path, {
+          preserveIfCached: true,
+        });
+        if (!existing.dirty) {
+          window.setTimeout(() => void reconcileDiskChange(), 0);
+        }
+        return;
+      }
+
       try {
         const doc = await readDocument(path, workspacePathRef.current);
+        const loadedTab: OpenTab = {
+          path: doc.path,
+          content: doc.content,
+          outline: doc.outline,
+          metadata: doc.metadata,
+          wordCount: doc.word_count,
+          writerGuide: doc.writer_guide,
+          writerGuidePath: doc.writer_guide_path,
+          dirty: false,
+          loaded: true,
+        };
+        setOpenTabs((prev) => {
+          const exists = prev.some((t) => t.path === doc.path);
+          return exists
+            ? prev.map((t) => (t.path === doc.path ? loadedTab : t))
+            : [...prev, loadedTab];
+        });
         setActiveFilePath(doc.path);
         localStorage.setItem(LAST_FILE_STORAGE_KEY, doc.path);
         setOutline(doc.outline);
@@ -992,12 +1321,142 @@ export default function App() {
         setPassError(null);
         setActiveSelection(null);
         setStatusMessage(null);
-        editorRef.current?.setDocument(doc.content, doc.path);
+        editorRef.current?.setDocument(doc.content, doc.path, {
+          preserveIfCached: false,
+        });
       } catch (err) {
+        // Remove stale unloaded tab if the file no longer exists on disk.
+        if (existing && !existing.loaded) {
+          setOpenTabs((prev) => prev.filter((t) => t.path !== path));
+        }
         setStatusMessage(`Failed to read file: ${String(err)}`);
       }
     },
-    [],
+    [reconcileDiskChange, snapshotActiveTab],
+  );
+
+  const clearEditorToEmpty = useCallback(() => {
+    setActiveFilePath(null);
+    localStorage.removeItem(LAST_FILE_STORAGE_KEY);
+    setOutline([]);
+    setPageMetadata(null);
+    setWordCount(0);
+    setWriterGuide(null);
+    setWriterGuidePath(null);
+    setDirty(false);
+    setExternalChange(null);
+    lastExternalDiskContentRef.current = null;
+    dismissedExternalContentRef.current = null;
+    setRejectedEdits([]);
+    setActiveSelection(null);
+    editorRef.current?.setDocument("", null, { preserveIfCached: false });
+  }, []);
+
+  const closeTabPaths = useCallback(
+    async (pathsToClose: string[], skipConfirm = false) => {
+      if (pathsToClose.length === 0) return;
+      const closeSet = new Set(pathsToClose);
+      const currentTabs = openTabsRef.current;
+
+      if (!skipConfirm) {
+        const dirtyTargets = currentTabs.filter(
+          (t) =>
+            closeSet.has(t.path) &&
+            (t.path === activeFileRef.current ? dirtyRef.current : t.dirty),
+        );
+        if (dirtyTargets.length > 0) {
+          const label =
+            dirtyTargets.length === 1
+              ? `"${dirtyTargets[0].path.split("/").pop()}"`
+              : `${dirtyTargets.length} unsaved files`;
+          const ok = await confirmAction(
+            `Discard unsaved changes to ${label}?`,
+            "Unsaved Changes",
+          );
+          if (!ok) return;
+        }
+      }
+
+      const activePath = activeFileRef.current;
+      const activeIdx = activePath
+        ? currentTabs.findIndex((t) => t.path === activePath)
+        : -1;
+      const remaining = currentTabs.filter((t) => !closeSet.has(t.path));
+
+      for (const p of pathsToClose) {
+        editorRef.current?.dropTabState(p);
+      }
+
+      setOpenTabs(remaining);
+
+      if (activePath && closeSet.has(activePath)) {
+        if (remaining.length === 0) {
+          clearEditorToEmpty();
+        } else {
+          const nextIdx = Math.min(Math.max(activeIdx, 0), remaining.length - 1);
+          const nextTab = remaining[nextIdx];
+          if (nextTab) {
+            await handleSelectFile(nextTab.path);
+          }
+        }
+      }
+    },
+    [clearEditorToEmpty, handleSelectFile],
+  );
+
+  const handleCloseTab = useCallback(
+    (path: string) => {
+      void closeTabPaths([path]);
+    },
+    [closeTabPaths],
+  );
+
+  const handleCloseOtherTabs = useCallback(
+    (keepPath: string) => {
+      const others = openTabsRef.current
+        .filter((t) => t.path !== keepPath)
+        .map((t) => t.path);
+      void closeTabPaths(others);
+    },
+    [closeTabPaths],
+  );
+
+  const handleCloseTabsToRight = useCallback(
+    (anchorPath: string) => {
+      const idx = openTabsRef.current.findIndex((t) => t.path === anchorPath);
+      if (idx < 0) return;
+      const toRight = openTabsRef.current.slice(idx + 1).map((t) => t.path);
+      void closeTabPaths(toRight);
+    },
+    [closeTabPaths],
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    void closeTabPaths(openTabsRef.current.map((t) => t.path));
+  }, [closeTabPaths]);
+
+  const handleReorderTabs = useCallback((fromPath: string, toPath: string) => {
+    setOpenTabs((prev) => {
+      const fromIdx = prev.findIndex((t) => t.path === fromPath);
+      const toIdx = prev.findIndex((t) => t.path === toPath);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  const handleStepTab = useCallback(
+    (delta: 1 | -1) => {
+      const tabs = openTabsRef.current;
+      if (tabs.length <= 1) return;
+      const currIdx = tabs.findIndex((t) => t.path === activeFileRef.current);
+      const nextIdx =
+        currIdx < 0 ? 0 : (currIdx + delta + tabs.length) % tabs.length;
+      void handleSelectFile(tabs[nextIdx].path);
+    },
+    [handleSelectFile],
   );
 
   const handleCreateFile = useCallback(
@@ -1047,6 +1506,13 @@ export default function App() {
         );
         setTree(res.tree);
         void remapDocumentThreads(oldPath, res.path).catch(() => {});
+        editorRef.current?.remapTabState(oldPath, res.path);
+        setOpenTabs((prev) =>
+          prev.map((t) => {
+            const remapped = remapAffectedPath(t.path, oldPath, res.path);
+            return remapped && remapped !== t.path ? { ...t, path: remapped } : t;
+          }),
+        );
         setActiveFilePath((curr) => remapAffectedPath(curr, oldPath, res.path));
       } catch (err) {
         setStatusMessage(String(err));
@@ -1068,6 +1534,13 @@ export default function App() {
         );
         setTree(res.tree);
         void remapDocumentThreads(sourcePath, res.path).catch(() => {});
+        editorRef.current?.remapTabState(sourcePath, res.path);
+        setOpenTabs((prev) =>
+          prev.map((t) => {
+            const remapped = remapAffectedPath(t.path, sourcePath, res.path);
+            return remapped && remapped !== t.path ? { ...t, path: remapped } : t;
+          }),
+        );
         setActiveFilePath((curr) =>
           remapAffectedPath(curr, sourcePath, res.path),
         );
@@ -1106,25 +1579,26 @@ export default function App() {
       try {
         const nextTree = await trashEntry(root, node.path, showAllFilesRef.current);
         setTree(nextTree);
-        if (
+        const affectedTabs = openTabsRef.current
+          .filter(
+            (t) => t.path === node.path || t.path.startsWith(`${node.path}/`),
+          )
+          .map((t) => t.path);
+        if (affectedTabs.length > 0) {
+          await closeTabPaths(affectedTabs, true);
+        } else if (
           activeFileRef.current &&
           (activeFileRef.current === node.path ||
             activeFileRef.current.startsWith(`${node.path}/`))
         ) {
-          setActiveFilePath(null);
-          localStorage.removeItem(LAST_FILE_STORAGE_KEY);
-          setOutline([]);
-          setPageMetadata(null);
-          setWordCount(0);
-          setDirty(false);
-          editorRef.current?.setDocument("");
+          clearEditorToEmpty();
         }
         flashStatus(`Moved "${node.name}" to Trash`);
       } catch (err) {
         setStatusMessage(String(err));
       }
     },
-    [flashStatus],
+    [clearEditorToEmpty, closeTabPaths, flashStatus],
   );
 
   const handleCopyEntry = useCallback(
@@ -1195,6 +1669,21 @@ export default function App() {
       setWordCount(result.word_count);
       setDirty(false);
       setExternalChange(null);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === activeFilePath
+            ? {
+                ...t,
+                content,
+                outline: result.outline,
+                metadata: result.metadata,
+                wordCount: result.word_count,
+                dirty: false,
+                loaded: true,
+              }
+            : t,
+        ),
+      );
       lastExternalDiskContentRef.current = null;
       dismissedExternalContentRef.current = null;
       flashStatus("Saved", 1500);
@@ -1214,7 +1703,7 @@ export default function App() {
 
   const handleReloadFromDisk = useCallback(async () => {
     if (activeFilePath) {
-      await handleSelectFile(activeFilePath);
+      await handleSelectFile(activeFilePath, { forceReload: true });
     }
   }, [activeFilePath, handleSelectFile]);
 
@@ -1658,18 +2147,55 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.metaKey && e.key === ",") {
         e.preventDefault();
         setSettingsOpen((v) => !v);
       } else if (e.key === "Escape" && settingsOpen) {
         e.preventDefault();
         setSettingsOpen(false);
+      } else if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setShowLeft((v) => !v);
+      } else if (e.metaKey && e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setShowRight((v) => !v);
       } else if (e.metaKey && e.key === "\\") {
         e.preventDefault();
         setShowLeft((v) => !v);
-      } else if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "l") {
+      } else if (e.metaKey && !e.altKey && e.key.toLowerCase() === "l") {
         e.preventDefault();
         setShowRight((v) => !v);
+      } else if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "w") {
+        if (activeFileRef.current) {
+          e.preventDefault();
+          handleCloseTab(activeFileRef.current);
+        }
+      } else if (e.metaKey && e.shiftKey && (e.key === "[" || e.key === "{")) {
+        e.preventDefault();
+        handleStepTab(-1);
+      } else if (e.metaKey && e.shiftKey && (e.key === "]" || e.key === "}")) {
+        e.preventDefault();
+        handleStepTab(1);
+      } else if (e.ctrlKey && !e.metaKey && e.key === "Tab") {
+        e.preventDefault();
+        handleStepTab(e.shiftKey ? -1 : 1);
+      } else if (
+        e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key >= "1" &&
+        e.key <= "9"
+      ) {
+        const tabs = openTabsRef.current;
+        if (tabs.length > 0) {
+          e.preventDefault();
+          const num = Number(e.key);
+          const idx = num === 9 ? tabs.length - 1 : num - 1;
+          if (tabs[idx]) {
+            void handleSelectFile(tabs[idx].path);
+          }
+        }
       } else if (e.metaKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         handleOpenFind(e.altKey);
@@ -1703,9 +2229,12 @@ export default function App() {
     cmdKOpen,
     findOpen,
     handleCloseFind,
+    handleCloseTab,
     handleOpenCmdK,
     handleOpenFind,
     handleOpenFolder,
+    handleSelectFile,
+    handleStepTab,
     settingsOpen,
   ]);
 
@@ -1728,6 +2257,8 @@ export default function App() {
         {
           "--left-sidebar-width": `${leftWidth}px`,
           "--right-drawer-width": `${rightWidth}px`,
+          "--editor-max-width":
+            editorWidthCh === 0 ? "100%" : `${editorWidthCh}ch`,
         } as React.CSSProperties
       }
     >
@@ -1737,7 +2268,7 @@ export default function App() {
             type="button"
             className={`icon-btn ${showLeft ? "is-on" : ""}`}
             onClick={() => setShowLeft((v) => !v)}
-            title="Toggle Sidebar (⌘\)"
+            title="Toggle Sidebar (⌘B)"
           >
             <PanelLeft size={16} />
           </button>
@@ -1788,6 +2319,58 @@ export default function App() {
                   <Hexagon size={13} />
                 </button>
               )}
+              <div className="width-popover-anchor" ref={widthMenuRef}>
+                <button
+                  type="button"
+                  className={`view-mode-btn ${widthMenuOpen ? "is-on" : ""}`}
+                  onClick={() => setWidthMenuOpen((v) => !v)}
+                  title={`Text width (${editorWidthCh === 0 ? "Full" : `${editorWidthCh}ch`})`}
+                >
+                  <MoveHorizontal size={13} />
+                </button>
+                {widthMenuOpen && (
+                  <div className="width-popover" role="dialog" aria-label="Text width">
+                    <div className="width-popover-header">
+                      <span>Text width</span>
+                      <span className="width-popover-value">
+                        {editorWidthCh === 0 ? "Full" : `${editorWidthCh}ch`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="width-slider"
+                      min={MIN_EDITOR_WIDTH_CH}
+                      max={MAX_EDITOR_WIDTH_CH}
+                      step={2}
+                      value={
+                        editorWidthCh === 0
+                          ? MAX_EDITOR_WIDTH_CH
+                          : editorWidthCh
+                      }
+                      onChange={(e) => setEditorWidthCh(Number(e.target.value))}
+                    />
+                    <div className="width-presets">
+                      {(
+                        [
+                          { label: "Narrow", val: 56 },
+                          { label: "Default", val: 68 },
+                          { label: "Wide", val: 84 },
+                          { label: "Full", val: 0 },
+                        ] as const
+                      ).map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          className={`width-preset-btn ${editorWidthCh === preset.val ? "is-on" : ""}`}
+                          onClick={() => setEditorWidthCh(preset.val)}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -1833,7 +2416,7 @@ export default function App() {
             type="button"
             className={`icon-btn ${showRight ? "is-on" : ""}`}
             onClick={() => setShowRight((v) => !v)}
-            title="Toggle Review Drawer (⌘⇧L)"
+            title="Toggle Editor Panel (⌘L / ⌥⌘B)"
           >
             <PanelRight size={16} />
           </button>
@@ -1908,6 +2491,8 @@ export default function App() {
           providerStatus={providerStatus}
           theme={theme}
           onThemeChange={setTheme}
+          editorWidthCh={editorWidthCh}
+          onEditorWidthChange={setEditorWidthCh}
           showAllFiles={showAllFiles}
           onToggleShowAllFiles={() => void handleToggleShowAllFiles()}
           inlineIslandsEnabled={inlineIslandsEnabled}
@@ -1981,6 +2566,21 @@ export default function App() {
         )}
 
         <main className="center-stage">
+          <TabBar
+            tabs={openTabs.map((t) => ({
+              path: t.path,
+              dirty: t.path === activeFilePath ? dirty : t.dirty,
+            }))}
+            activePath={activeFilePath}
+            onSelectTab={(p) => void handleSelectFile(p)}
+            onCloseTab={handleCloseTab}
+            onCloseOtherTabs={handleCloseOtherTabs}
+            onCloseTabsToRight={handleCloseTabsToRight}
+            onCloseAllTabs={handleCloseAllTabs}
+            onReorderTabs={handleReorderTabs}
+            onRevealInFinder={(p) => void handleRevealInFinder(p)}
+            onCopyPath={(p, rel) => void handleCopyPath(p, rel)}
+          />
           <div className="editor-pane" ref={editorPaneRef}>
             {findOpen && activeFilePath && (
               <FindBar
@@ -2095,10 +2695,19 @@ export default function App() {
                 forceSourceMode={isProseFile && sourceMode}
                 mdxIslandConfig={mdxIslandConfig}
                 onChange={(text) => {
+                  const wc = text.trim() ? text.trim().split(/\s+/).length : 0;
                   setDirty(true);
-                  setWordCount(
-                    text.trim() ? text.trim().split(/\s+/).length : 0,
-                  );
+                  setWordCount(wc);
+                  const curr = activeFileRef.current;
+                  if (curr) {
+                    setOpenTabs((prev) =>
+                      prev.map((t) =>
+                        t.path === curr
+                          ? { ...t, content: text, wordCount: wc, dirty: true }
+                          : t,
+                      ),
+                    );
+                  }
                   scheduleBufferSync(text);
                 }}
                 onSelectionChange={setActiveSelection}
@@ -2107,6 +2716,14 @@ export default function App() {
                 onSaveShortcut={handleSave}
                 onCmdKShortcut={handleOpenCmdK}
                 onFindShortcut={handleOpenFind}
+                onToggleLeftShortcut={() => setShowLeft((v) => !v)}
+                onToggleRightShortcut={() => setShowRight((v) => !v)}
+                onCloseTabShortcut={() => {
+                  if (activeFileRef.current) {
+                    handleCloseTab(activeFileRef.current);
+                  }
+                }}
+                onStepTabShortcut={handleStepTab}
               />
             </div>
 

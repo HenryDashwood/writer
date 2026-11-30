@@ -725,7 +725,9 @@ function renderCellInline(cell: string, container: HTMLElement): void {
       const a = document.createElement("span");
       a.className = "cm-md-link";
       a.textContent = m[6];
-      a.title = m[7];
+      const href = parseMarkdownLinkDestination(m[7]) ?? m[7];
+      a.dataset.href = href;
+      a.title = `${href} — ⌘+Click to open`;
       container.appendChild(a);
     } else if (m[8] !== undefined) {
       const sup = document.createElement("sup");
@@ -738,6 +740,101 @@ function renderCellInline(cell: string, container: HTMLElement): void {
   if (lastIdx < cell.length) {
     container.appendChild(document.createTextNode(cell.slice(lastIdx)));
   }
+}
+
+export function parseMarkdownLinkDestination(destRaw: string): string | null {
+  const trimmed = destRaw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("<")) {
+    const closeAngle = trimmed.indexOf(">");
+    if (closeAngle > 1) {
+      return trimmed.slice(1, closeAngle).trim() || null;
+    }
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  return (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed) || null;
+}
+
+export function normalizeOpenableUrl(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^<|>$/g, "");
+  if (!cleaned) return null;
+  if (/^(https?:\/\/|mailto:)/i.test(cleaned)) {
+    return cleaned;
+  }
+  if (/^www\.[^\s/$.?#].[^\s]*$/i.test(cleaned)) {
+    return `https://${cleaned}`;
+  }
+  return null;
+}
+
+function trimTrailingUrlPunctuation(url: string): string {
+  let out = url;
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    if (/[.,;:!?]/.test(last)) {
+      out = out.slice(0, -1);
+    } else if (last === ")") {
+      const opens = (out.match(/\(/g) ?? []).length;
+      const closes = (out.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+      } else {
+        break;
+      }
+    } else if (last === "]") {
+      const opens = (out.match(/\[/g) ?? []).length;
+      const closes = (out.match(/\]/g) ?? []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+export function findLinkUrlAtPos(
+  lineText: string,
+  offsetInLine: number,
+): string | null {
+  // 1. Markdown inline links: [text](url) or [text](<url> "title")
+  const mdLinkRe =
+    /\[[^\]]*\]\((<[^>\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\)/g;
+  for (const m of lineText.matchAll(mdLinkRe)) {
+    if (m.index === undefined) continue;
+    const start = m.index;
+    const end = start + m[0].length;
+    if (offsetInLine >= start && offsetInLine <= end) {
+      const dest = parseMarkdownLinkDestination(m[1]);
+      const normalized = dest ? normalizeOpenableUrl(dest) : null;
+      if (normalized) return normalized;
+    }
+  }
+
+  // 2. Bare or angle-bracketed URLs (also covers JSX href="https://..." and code comments)
+  const bareUrlRe = /\b(?:https?:\/\/|mailto:)[^\s<>"'`]+/gi;
+  for (const m of lineText.matchAll(bareUrlRe)) {
+    if (m.index === undefined) continue;
+    const cleaned = trimTrailingUrlPunctuation(m[0]);
+    const start = m.index;
+    const end = start + cleaned.length;
+    if (offsetInLine >= start && offsetInLine <= end) {
+      const normalized = normalizeOpenableUrl(cleaned);
+      if (normalized) return normalized;
+    }
+  }
+
+  return null;
+}
+
+function linkMarkAttributes(href: string): Record<string, string> {
+  return {
+    "data-href": href,
+    title: `${href} — ⌘+Click to open`,
+  };
 }
 
 class MarkdownTableWidget extends WidgetType {
@@ -806,8 +903,15 @@ class MarkdownTableWidget extends WidgetType {
     scroller.appendChild(table);
     wrapper.appendChild(scroller);
 
-    // Clicking the table also opens it for direct Markdown editing.
+    // Clicking the table also opens it for direct Markdown editing,
+    // except ⌘+Click on a link which opens the URL in the browser.
     table.onmousedown = (e) => {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        (e.target as HTMLElement | null)?.closest("[data-href]")
+      ) {
+        return;
+      }
       e.preventDefault();
       const targetPos = Math.min(this.pos, view.state.doc.length);
       view.dispatch({ selection: { anchor: targetPos } });
@@ -836,6 +940,77 @@ class HorizontalRuleWidget extends WidgetType {
   ignoreEvent(): boolean {
     return false;
   }
+}
+
+class BulletMarkerWidget extends WidgetType {
+  constructor(private readonly level: number) {
+    super();
+  }
+
+  eq(other: BulletMarkerWidget): boolean {
+    return this.level === other.level;
+  }
+
+  toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = `cm-md-bullet-marker cm-md-bullet-l${Math.min(this.level, 2)}`;
+    span.setAttribute("aria-hidden", "true");
+    const dot = document.createElement("span");
+    dot.className = "cm-md-bullet-glyph";
+    span.appendChild(dot);
+    return span;
+  }
+
+  ignoreEvent(): boolean {
+    return false;
+  }
+}
+
+class TaskCheckboxWidget extends WidgetType {
+  constructor(
+    private readonly checked: boolean,
+    private readonly bracketFrom: number,
+  ) {
+    super();
+  }
+
+  eq(other: TaskCheckboxWidget): boolean {
+    return (
+      this.checked === other.checked &&
+      this.bracketFrom === other.bracketFrom
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `cm-md-task-box ${this.checked ? "is-checked" : ""}`;
+    btn.setAttribute("aria-label", this.checked ? "Mark incomplete" : "Mark complete");
+    btn.textContent = this.checked ? "✓" : "";
+    btn.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pos = this.bracketFrom + 1;
+      if (pos < view.state.doc.length) {
+        view.dispatch({
+          changes: { from: pos, to: pos + 1, insert: this.checked ? " " : "x" },
+        });
+      }
+    };
+    return btn;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function measureIndentSpaces(raw: string): number {
+  let count = 0;
+  for (let i = 0; i < raw.length; i++) {
+    count += raw[i] === "\t" ? 2 : 1;
+  }
+  return count;
 }
 
 class CodeFenceHeaderWidget extends WidgetType {
@@ -1191,11 +1366,14 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         const raw = text.slice(nFrom, nTo);
         const closeBracket = raw.indexOf("](");
         if (closeBracket > 1 && raw.startsWith("[") && raw.endsWith(")")) {
+          const href = parseMarkdownLinkDestination(
+            raw.slice(closeBracket + 2, -1),
+          );
           marksAndLines.push(
-            Decoration.mark({ class: "cm-md-link" }).range(
-              nFrom + 1,
-              nFrom + closeBracket,
-            ),
+            Decoration.mark({
+              class: "cm-md-link",
+              attributes: href ? linkMarkAttributes(href) : undefined,
+            }).range(nFrom + 1, nFrom + closeBracket),
           );
           if (!selectionTouches(state, nFrom, nTo)) {
             replacements.push({ from: nFrom, to: nFrom + 1, deco: hiddenMark });
@@ -1205,6 +1383,53 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
               deco: hiddenMark,
             });
           }
+        }
+        return;
+      }
+
+      if (name === "Autolink" && nTo > nFrom + 2) {
+        const raw = text.slice(nFrom, nTo);
+        if (raw.startsWith("<") && raw.endsWith(">")) {
+          const href = normalizeOpenableUrl(raw.slice(1, -1));
+          if (href) {
+            marksAndLines.push(
+              Decoration.mark({
+                class: "cm-md-link",
+                attributes: linkMarkAttributes(href),
+              }).range(nFrom + 1, nTo - 1),
+            );
+            if (!selectionTouches(state, nFrom, nTo)) {
+              replacements.push({
+                from: nFrom,
+                to: nFrom + 1,
+                deco: hiddenMark,
+              });
+              replacements.push({
+                from: nTo - 1,
+                to: nTo,
+                deco: hiddenMark,
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (
+        name === "URL" &&
+        nTo > nFrom &&
+        node.node.parent?.name !== "Link" &&
+        node.node.parent?.name !== "Image" &&
+        node.node.parent?.name !== "Autolink"
+      ) {
+        const href = normalizeOpenableUrl(text.slice(nFrom, nTo));
+        if (href) {
+          marksAndLines.push(
+            Decoration.mark({
+              class: "cm-md-link",
+              attributes: linkMarkAttributes(href),
+            }).range(nFrom, nTo),
+          );
         }
       }
     },
@@ -1341,17 +1566,38 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       continue;
     }
 
-    // Top-level ESM import block: completely hidden in Live Preview (toggle `</>` Source mode
-    // to inspect or edit imports) so clicking near the top never shifts the page down.
-    if (/^import\s+/.test(line.text)) {
-      let endLn = ln;
+    // Top-level ESM import block (including multi-line `import {\n  ...\n} from "...";`):
+    // completely hidden in Live Preview (toggle `</>` Source mode to inspect or edit imports)
+    // so clicking near the top never shifts the page down.
+    if (/^import(?:\s+|["'{*])/.test(line.text)) {
+      const scanImportStmtEnd = (startLn: number): number => {
+        let depth = 0;
+        for (let s = startLn; s <= Math.min(doc.lines, startLn + 40); s++) {
+          const t = doc.line(s).text;
+          if (s === startLn && /^import\s*["'][^"']+["']\s*;?\s*$/.test(t.trim())) {
+            return s;
+          }
+          for (const ch of t) {
+            if (ch === "{") depth++;
+            else if (ch === "}") depth = Math.max(0, depth - 1);
+          }
+          if (depth === 0 && /\bfrom\s*["'][^"']+["']/.test(t)) {
+            return s;
+          }
+        }
+        return startLn;
+      };
+
+      let endLn = scanImportStmtEnd(ln);
       while (endLn < doc.lines) {
         const nextText = doc.line(endLn + 1).text;
-        if (/^import\s+/.test(nextText) || nextText.trim() === "") {
+        if (/^import(?:\s+|["'{*])/.test(nextText)) {
+          endLn = scanImportStmtEnd(endLn + 1);
+        } else if (nextText.trim() === "") {
           endLn++;
           if (
-            nextText.trim() === "" &&
-            (endLn >= doc.lines || !/^import\s+/.test(doc.line(endLn + 1).text))
+            endLn >= doc.lines ||
+            !/^import(?:\s+|["'{*])/.test(doc.line(endLn + 1).text)
           ) {
             break;
           }
@@ -1549,6 +1795,103 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         ln = endLn + 1;
         continue;
       }
+    }
+
+    // Bullet, task, and ordered Markdown lists with clean hanging indentation.
+    const taskMatch = /^([ \t]*)([-*+])([ \t]+)(\[([ xX])\])([ \t]+)/.exec(
+      line.text,
+    );
+    if (taskMatch) {
+      const depth = Math.min(5, Math.floor(measureIndentSpaces(taskMatch[1]) / 2));
+      const checked = taskMatch[5].toLowerCase() === "x";
+      const markerEnd = line.from + taskMatch[0].length;
+      const bracketFrom =
+        line.from +
+        taskMatch[1].length +
+        taskMatch[2].length +
+        taskMatch[3].length;
+      if (!lineDecorated.has(line.from)) {
+        lineDecorated.add(line.from);
+        marksAndLines.push(
+          Decoration.line({
+            class: `cm-md-list-line cm-md-ul-line ${checked ? "cm-md-task-done" : ""}`,
+            attributes: { style: `--list-depth: ${depth}` },
+          }).range(line.from),
+        );
+      }
+      if (!selectionTouches(state, line.from, markerEnd)) {
+        replacements.push({
+          from: line.from,
+          to: markerEnd,
+          deco: Decoration.replace({
+            widget: new TaskCheckboxWidget(checked, bracketFrom),
+          }),
+        });
+      }
+      ln++;
+      continue;
+    }
+
+    const bulletMatch = /^([ \t]*)([-*+])([ \t]+)/.exec(line.text);
+    if (bulletMatch) {
+      const depth = Math.min(5, Math.floor(measureIndentSpaces(bulletMatch[1]) / 2));
+      const markerEnd = line.from + bulletMatch[0].length;
+      if (!lineDecorated.has(line.from)) {
+        lineDecorated.add(line.from);
+        marksAndLines.push(
+          Decoration.line({
+            class: "cm-md-list-line cm-md-ul-line",
+            attributes: { style: `--list-depth: ${depth}` },
+          }).range(line.from),
+        );
+      }
+      if (!selectionTouches(state, line.from, markerEnd)) {
+        replacements.push({
+          from: line.from,
+          to: markerEnd,
+          deco: Decoration.replace({
+            widget: new BulletMarkerWidget(depth),
+          }),
+        });
+      }
+      ln++;
+      continue;
+    }
+
+    const orderedMatch = /^([ \t]*)(\d+[.)])([ \t]+)/.exec(line.text);
+    if (orderedMatch) {
+      const depth = Math.min(
+        5,
+        Math.floor(measureIndentSpaces(orderedMatch[1]) / 2),
+      );
+      const indentEnd = line.from + orderedMatch[1].length;
+      const markerEnd = indentEnd + orderedMatch[2].length + orderedMatch[3].length;
+      if (!lineDecorated.has(line.from)) {
+        lineDecorated.add(line.from);
+        marksAndLines.push(
+          Decoration.line({
+            class: "cm-md-list-line cm-md-ol-line",
+            attributes: { style: `--list-depth: ${depth}` },
+          }).range(line.from),
+        );
+      }
+      if (!selectionTouches(state, line.from, markerEnd)) {
+        if (indentEnd > line.from) {
+          replacements.push({
+            from: line.from,
+            to: indentEnd,
+            deco: hiddenMark,
+          });
+        }
+        marksAndLines.push(
+          Decoration.mark({ class: "cm-md-ol-marker" }).range(
+            indentEnd,
+            markerEnd,
+          ),
+        );
+      }
+      ln++;
+      continue;
     }
 
     ln++;

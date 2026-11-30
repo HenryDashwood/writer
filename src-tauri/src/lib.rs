@@ -8,7 +8,8 @@ pub mod threads;
 pub mod watcher;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -225,6 +226,11 @@ fn open_with_default_app(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    workspace::open_external_url(&url)
+}
+
+#[tauri::command]
 fn copy_to_clipboard(text: String) -> Result<(), String> {
     workspace::copy_to_clipboard(&text)
 }
@@ -434,6 +440,71 @@ async fn install_update(app: AppHandle, version: String) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+/// Queue of filesystem paths passed by macOS "Open With → Writer" (or CLI args)
+/// before the React frontend finished mounting and listening for events.
+#[derive(Default)]
+struct PendingOpenFiles(Mutex<Vec<String>>);
+
+/// Resolved target when opening an arbitrary file or folder from Finder / macOS.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ExternalOpenTarget {
+    pub path: String,
+    pub is_dir: bool,
+    pub workspace_root: String,
+}
+
+fn find_project_root_for_file(file_path: &Path) -> PathBuf {
+    let parent = file_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut current = parent.clone();
+    for _ in 0..8 {
+        if current.join(".git").exists()
+            || current.join("package.json").exists()
+            || current.join("Cargo.toml").exists()
+        {
+            return current;
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    parent
+}
+
+fn resolve_external_open_target(raw_path: &Path) -> Result<ExternalOpenTarget, String> {
+    if !raw_path.exists() {
+        return Err(format!("Path does not exist: {}", raw_path.display()));
+    }
+    let resolved = std::fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+    let is_dir = resolved.is_dir();
+    let workspace_root = if is_dir {
+        resolved.clone()
+    } else {
+        find_project_root_for_file(&resolved)
+    };
+    Ok(ExternalOpenTarget {
+        path: resolved.to_string_lossy().to_string(),
+        is_dir,
+        workspace_root: workspace_root.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn take_pending_open_files(pending: State<'_, PendingOpenFiles>) -> Vec<String> {
+    pending
+        .0
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn resolve_external_path(path: String) -> Result<ExternalOpenTarget, String> {
+    resolve_external_open_target(Path::new(&path))
+}
+
 #[tauri::command]
 fn restart_writer(app: AppHandle) {
     app.request_restart();
@@ -441,6 +512,20 @@ fn restart_writer(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let initial_open_files: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .filter_map(|arg| {
+            let p = PathBuf::from(&arg);
+            p.exists().then(|| {
+                std::fs::canonicalize(&p)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_string()
+            })
+        })
+        .collect();
+
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -468,6 +553,7 @@ pub fn run() {
     let app = builder
         .manage(WatcherState::default())
         .manage(MdxServerState::default())
+        .manage(PendingOpenFiles(Mutex::new(initial_open_files)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -485,6 +571,7 @@ pub fn run() {
             trash_entry,
             reveal_in_finder,
             open_with_default_app,
+            open_external_url,
             copy_to_clipboard,
             read_document,
             save_document,
@@ -508,15 +595,47 @@ pub fn run() {
             check_for_update,
             install_update,
             restart_writer,
+            take_pending_open_files,
+            resolve_external_path,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Writer");
 
     app.run(|app_handle, event| {
-        if matches!(event, RunEvent::Exit) {
-            if let Some(state) = app_handle.try_state::<MdxServerState>() {
-                state.shutdown();
+        match event {
+            RunEvent::Exit => {
+                if let Some(state) = app_handle.try_state::<MdxServerState>() {
+                    state.shutdown();
+                }
             }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            RunEvent::Opened { urls } => {
+                let paths: Vec<String> = urls
+                    .into_iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .map(|p| {
+                        std::fs::canonicalize(&p)
+                            .unwrap_or(p)
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .collect();
+                if !paths.is_empty() {
+                    if let Some(pending) = app_handle.try_state::<PendingOpenFiles>() {
+                        if let Ok(mut queue) = pending.0.lock() {
+                            queue.extend(paths.iter().cloned());
+                        }
+                    }
+                    for path in paths {
+                        let _ = app_handle.emit_to("main", "open-external-file", path);
+                    }
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                }
+            }
+            _ => {}
         }
     });
 }
@@ -531,5 +650,15 @@ mod tests {
         assert_eq!(info.name, "writer");
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
         assert!(!info.platform.is_empty());
+    }
+
+    #[test]
+    fn resolves_external_file_to_enclosing_project_root() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sample = manifest_dir.join("src/lib.rs");
+        let target = resolve_external_open_target(&sample).unwrap();
+        assert!(!target.is_dir);
+        assert!(target.path.ends_with("src-tauri/src/lib.rs"));
+        assert!(target.workspace_root.ends_with("src-tauri"));
     }
 }

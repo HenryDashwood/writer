@@ -510,6 +510,40 @@ pub fn open_with_default_app(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Validates that a URL uses an allowed external scheme (`http://`, `https://`, or `mailto:`).
+pub fn validate_external_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:"))
+    {
+        return Err(format!("Unsupported URL scheme: {trimmed}"));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("URL contains control characters.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Opens an external web or mailto URL in the user's default browser / handler.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let valid = validate_external_url(url)?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&valid)
+            .spawn()
+            .map_err(|err| format!("Failed to open URL: {err}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = valid;
+        Err("Opening external URLs is only supported on macOS.".to_string())
+    }
+}
+
 /// Writes plain text directly to the macOS clipboard via `pbcopy` (more reliable
 /// than WebView clipboard permissions).
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -1148,5 +1182,25 @@ Hello world.
         assert_eq!(sib_meta.source.as_deref(), Some("sibling_page_tsx"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_external_urls() {
+        assert_eq!(
+            validate_external_url(" https://example.com/path?a=1&b=2 ").unwrap(),
+            "https://example.com/path?a=1&b=2"
+        );
+        assert_eq!(
+            validate_external_url("http://localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            validate_external_url("mailto:hi@example.com").unwrap(),
+            "mailto:hi@example.com"
+        );
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("/Applications/Calculator.app").is_err());
+        assert!(validate_external_url("https://example.com/\nfoo").is_err());
     }
 }

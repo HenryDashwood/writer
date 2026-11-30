@@ -55,6 +55,8 @@ interface SettingsPageProps {
   providerStatus: ProviderStatus | null;
   theme: "light" | "dark";
   onThemeChange: (theme: "light" | "dark") => void;
+  editorWidthCh: number;
+  onEditorWidthChange: (ch: number) => void;
   showAllFiles: boolean;
   onToggleShowAllFiles: () => void;
   inlineIslandsEnabled: boolean;
@@ -147,6 +149,8 @@ export function SettingsPage({
   providerStatus,
   theme,
   onThemeChange,
+  editorWidthCh,
+  onEditorWidthChange,
   showAllFiles,
   onToggleShowAllFiles,
   inlineIslandsEnabled,
@@ -1184,6 +1188,45 @@ export function SettingsPage({
               </div>
 
               <div className="settings-card">
+                <div className="settings-card-row" style={{ marginBottom: 10 }}>
+                  <div>
+                    <div className="settings-label">Text column width</div>
+                    <div className="settings-sub">
+                      Adjust prose line measure ({editorWidthCh === 0 ? "Full width" : `${editorWidthCh}ch`}). Also available from the topbar.
+                    </div>
+                  </div>
+                  <div className="settings-segmented">
+                    {(
+                      [
+                        { label: "Narrow", val: 56 },
+                        { label: "Default", val: 68 },
+                        { label: "Wide", val: 84 },
+                        { label: "Full", val: 0 },
+                      ] as const
+                    ).map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        className={`small-btn ${editorWidthCh === preset.val ? "is-on" : ""}`}
+                        onClick={() => onEditorWidthChange(preset.val)}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  className="width-slider"
+                  min={50}
+                  max={110}
+                  step={2}
+                  value={editorWidthCh === 0 ? 110 : editorWidthCh}
+                  onChange={(e) => onEditorWidthChange(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="settings-card">
                 <label className="settings-toggle-row">
                   <input
                     type="checkbox"
@@ -1228,11 +1271,15 @@ export function SettingsPage({
                   <div><code>⌘,</code> Open / close Settings</div>
                   <div><code>/</code> Run a skill in chat</div>
                   <div><code>⌘K</code> Targeted selection edit</div>
+                  <div><code>⌘F</code> / <code>⌥⌘F</code> Find / Replace</div>
                   <div><code>⌘S</code> Save document</div>
                   <div><code>⌘O</code> Open writing folder</div>
                   <div><code>⌘N</code> New file</div>
-                  <div><code>⌘\</code> Toggle sidebar</div>
-                  <div><code>⌘⇧L</code> Toggle editor drawer</div>
+                  <div><code>⌘B</code> / <code>⌘\</code> Toggle left sidebar</div>
+                  <div><code>⌘L</code> / <code>⌥⌘B</code> Toggle AI editor panel</div>
+                  <div><code>⌘W</code> Close active tab</div>
+                  <div><code>⇧⌘[</code> / <code>⇧⌘]</code> Previous / next tab</div>
+                  <div><code>⌘1</code>–<code>⌘9</code> Jump to tab</div>
                   <div><code>⌘]</code> / <code>⌘[</code> Next / previous edit</div>
                   <div><code>⌘↵</code> / <code>⌘⌫</code> Accept / reject edit</div>
                 </div>

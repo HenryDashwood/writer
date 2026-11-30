@@ -18,17 +18,21 @@ import {
   keymap,
   placeholder,
 } from "@codemirror/view";
+import { openExternalUrl } from "../api";
 import type { EditKind, ResolvedComment, ResolvedHunk } from "../types";
 import { extensionsForFile, getDocumentModeInfo } from "./codeMode";
 import {
+  findLinkUrlAtPos,
   type MdxIslandConfig,
   mdxIslandConfigFacet,
+  normalizeOpenableUrl,
 } from "./livePreview";
 import {
   acceptAllHunks,
   acceptHunk,
   acceptHunksByKind,
   diffOverlayExtension,
+  diffOverlayField,
   type DiffOverlayState,
   dismissComment,
   focusComment,
@@ -68,7 +72,13 @@ export interface CursorAnchorRect {
 }
 
 export interface EditorCanvasHandle {
-  setDocument: (content: string, filePath?: string | null) => void;
+  setDocument: (
+    content: string,
+    filePath?: string | null,
+    opts?: { preserveIfCached?: boolean },
+  ) => void;
+  dropTabState: (filePath: string) => void;
+  remapTabState: (oldPath: string, newPath: string) => void;
   replaceContentSilently: (content: string) => void;
   getContent: () => string;
   getSelection: () => SelectionSnapshot | null;
@@ -107,6 +117,10 @@ interface EditorCanvasProps {
   onSaveShortcut: () => void;
   onCmdKShortcut: () => void;
   onFindShortcut?: (withReplace: boolean) => void;
+  onToggleLeftShortcut?: () => void;
+  onToggleRightShortcut?: () => void;
+  onCloseTabShortcut?: () => void;
+  onStepTabShortcut?: (delta: 1 | -1) => void;
 }
 
 /**
@@ -137,9 +151,33 @@ function initialProseCursor(content: string): number {
 
   while (i < lines.length) {
     const trimmed = lines[i].trim();
-    if (trimmed === "" || trimmed.startsWith("import ")) {
+    if (trimmed === "") {
       offset += lines[i].length + 1;
       i++;
+      continue;
+    }
+    if (/^import(?:\s+|["'{*])/.test(trimmed)) {
+      let depth = 0;
+      const start = i;
+      while (i < lines.length && i < start + 40) {
+        const lineText = lines[i];
+        offset += lineText.length + 1;
+        if (
+          i === start &&
+          /^import\s*["'][^"']+["']\s*;?\s*$/.test(lineText.trim())
+        ) {
+          i++;
+          break;
+        }
+        for (const ch of lineText) {
+          if (ch === "{") depth++;
+          else if (ch === "}") depth = Math.max(0, depth - 1);
+        }
+        i++;
+        if (depth === 0 && /\bfrom\s*["'][^"']+["']/.test(lineText)) {
+          break;
+        }
+      }
       continue;
     }
     if (/^export\s+const\s+metadata\s*=\s*\{/.test(trimmed)) {
@@ -231,11 +269,19 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       onSaveShortcut,
       onCmdKShortcut,
       onFindShortcut,
+      onToggleLeftShortcut,
+      onToggleRightShortcut,
+      onCloseTabShortcut,
+      onStepTabShortcut,
     },
     ref,
   ) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const viewRef = useRef<EditorView | null>(null);
+    const currentPathRef = useRef<string | null>(filePath);
+    const tabCacheRef = useRef<
+      Map<string, { state: EditorState; scrollTop: number }>
+    >(new Map());
     const modeCompartmentRef = useRef(new Compartment());
     const islandCompartmentRef = useRef(new Compartment());
     const onChangeRef = useRef(onChange);
@@ -245,7 +291,12 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const onSaveRef = useRef(onSaveShortcut);
     const onCmdKRef = useRef(onCmdKShortcut);
     const onFindShortcutRef = useRef(onFindShortcut);
+    const onToggleLeftRef = useRef(onToggleLeftShortcut);
+    const onToggleRightRef = useRef(onToggleRightShortcut);
+    const onCloseTabRef = useRef(onCloseTabShortcut);
+    const onStepTabRef = useRef(onStepTabShortcut);
     const forceSourceRef = useRef(forceSourceMode);
+    const islandCfgRef = useRef(mdxIslandConfig);
     const suppressChangeRef = useRef(false);
 
     onChangeRef.current = onChange;
@@ -255,25 +306,31 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     onSaveRef.current = onSaveShortcut;
     onCmdKRef.current = onCmdKShortcut;
     onFindShortcutRef.current = onFindShortcut;
+    onToggleLeftRef.current = onToggleLeftShortcut;
+    onToggleRightRef.current = onToggleRightShortcut;
+    onCloseTabRef.current = onCloseTabShortcut;
+    onStepTabRef.current = onStepTabShortcut;
     forceSourceRef.current = forceSourceMode;
+    islandCfgRef.current = mdxIslandConfig;
 
-    const isCode = getDocumentModeInfo(filePath).isCode || forceSourceMode;
-
-    useEffect(() => {
-      if (!hostRef.current) return;
-
-      const state = EditorState.create({
-        doc: initialContent,
+    const createFreshState = (
+      docText: string,
+      docPath: string | null,
+    ): EditorState => {
+      const targetIsCode =
+        getDocumentModeInfo(docPath).isCode || forceSourceRef.current;
+      return EditorState.create({
+        doc: docText,
         selection: {
-          anchor: isCode ? 0 : initialProseCursor(initialContent),
+          anchor: targetIsCode ? 0 : initialProseCursor(docText),
         },
         extensions: [
           history(),
           islandCompartmentRef.current.of(
-            mdxIslandConfigFacet.of(mdxIslandConfig),
+            mdxIslandConfigFacet.of(islandCfgRef.current),
           ),
           modeCompartmentRef.current.of(
-            extensionsForFile(filePath, forceSourceMode),
+            extensionsForFile(docPath, forceSourceRef.current),
           ),
           EditorView.lineWrapping,
           cmdKRangeField,
@@ -309,10 +366,95 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                 return true;
               },
             },
+            {
+              key: "Mod-b",
+              run: () => {
+                onToggleLeftRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-\\",
+              run: () => {
+                onToggleLeftRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-l",
+              run: () => {
+                onToggleRightRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-Shift-l",
+              run: () => {
+                onToggleRightRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-Alt-b",
+              run: () => {
+                onToggleRightRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-w",
+              run: () => {
+                onCloseTabRef.current?.();
+                return true;
+              },
+            },
+            {
+              key: "Mod-Shift-]",
+              run: () => {
+                onStepTabRef.current?.(1);
+                return true;
+              },
+            },
+            {
+              key: "Mod-Shift-[",
+              run: () => {
+                onStepTabRef.current?.(-1);
+                return true;
+              },
+            },
             indentWithTab,
             ...defaultKeymap,
             ...historyKeymap,
           ]),
+          EditorView.domEventHandlers({
+            mousedown(event, view) {
+              if (event.button !== 0 || !(event.metaKey || event.ctrlKey)) {
+                return false;
+              }
+              const target = event.target as HTMLElement | null;
+              const attrHref = target
+                ?.closest<HTMLElement>("[data-href]")
+                ?.getAttribute("data-href");
+              let url = attrHref ? normalizeOpenableUrl(attrHref) : null;
+
+              if (!url) {
+                const pos = view.posAtCoords({
+                  x: event.clientX,
+                  y: event.clientY,
+                });
+                if (pos !== null) {
+                  const line = view.state.doc.lineAt(pos);
+                  url = findLinkUrlAtPos(line.text, pos - line.from);
+                }
+              }
+
+              if (!url) return false;
+              event.preventDefault();
+              event.stopPropagation();
+              void openExternalUrl(url).catch(() => {});
+              return true;
+            },
+          }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !suppressChangeRef.current) {
               onChangeRef.current(update.state.doc.toString());
@@ -331,6 +473,14 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
           }),
         ],
       });
+    };
+
+    const isCode = getDocumentModeInfo(filePath).isCode || forceSourceMode;
+
+    useEffect(() => {
+      if (!hostRef.current) return;
+
+      const state = createFreshState(initialContent, filePath);
 
       const view = new EditorView({
         state,
@@ -369,28 +519,93 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     }, [mdxIslandConfig]);
 
     useImperativeHandle(ref, () => ({
-      setDocument(content: string, nextFilePath?: string | null) {
+      setDocument(
+        content: string,
+        nextFilePath?: string | null,
+        opts?: { preserveIfCached?: boolean },
+      ) {
         const view = viewRef.current;
         if (!view) return;
-        suppressChangeRef.current = true;
-        const effects = [setHunksEffect.of([]), setCommentsEffect.of([])];
-        if (nextFilePath !== undefined) {
-          effects.push(
-            modeCompartmentRef.current.reconfigure(
-              extensionsForFile(nextFilePath, forceSourceRef.current),
-            ) as never,
-          );
+        const prevPath = currentPathRef.current;
+        const resolvedNextPath =
+          nextFilePath !== undefined ? nextFilePath : filePath;
+
+        // Snapshot outgoing tab's EditorState (undo stack, hunks, cursor) & scroll position.
+        if (prevPath && prevPath !== resolvedNextPath) {
+          tabCacheRef.current.set(prevPath, {
+            state: view.state,
+            scrollTop: view.scrollDOM.scrollTop,
+          });
         }
-        const targetIsCode =
-          getDocumentModeInfo(nextFilePath ?? filePath).isCode ||
-          forceSourceRef.current;
-        const anchor = targetIsCode ? 0 : initialProseCursor(content);
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: content },
-          effects,
-          selection: { anchor },
-        });
+
+        currentPathRef.current = resolvedNextPath ?? null;
+        suppressChangeRef.current = true;
+
+        const cached =
+          opts?.preserveIfCached && resolvedNextPath
+            ? tabCacheRef.current.get(resolvedNextPath)
+            : undefined;
+
+        if (cached) {
+          view.setState(cached.state);
+          view.dispatch({
+            effects: [
+              modeCompartmentRef.current.reconfigure(
+                extensionsForFile(resolvedNextPath ?? null, forceSourceRef.current),
+              ),
+              islandCompartmentRef.current.reconfigure(
+                mdxIslandConfigFacet.of(islandCfgRef.current),
+              ),
+            ],
+          });
+          const restoredScroll = cached.scrollTop;
+          requestAnimationFrame(() => {
+            if (viewRef.current) {
+              viewRef.current.scrollDOM.scrollTop = restoredScroll;
+            }
+          });
+        } else {
+          if (resolvedNextPath) {
+            tabCacheRef.current.delete(resolvedNextPath);
+          }
+          const fresh = createFreshState(content, resolvedNextPath ?? null);
+          view.setState(fresh);
+          view.scrollDOM.scrollTop = 0;
+        }
+
+        const diffNow = view.state.field(diffOverlayField, false);
+        onDiffRef.current(
+          diffNow ?? {
+            hunks: [],
+            focusedId: null,
+            comments: [],
+            focusedCommentId: null,
+          },
+        );
         suppressChangeRef.current = false;
+      },
+      dropTabState(pathToDrop: string) {
+        tabCacheRef.current.delete(pathToDrop);
+        if (currentPathRef.current === pathToDrop) {
+          currentPathRef.current = null;
+        }
+      },
+      remapTabState(oldPath: string, newPath: string) {
+        for (const [key, val] of Array.from(tabCacheRef.current.entries())) {
+          if (key === oldPath || key.startsWith(`${oldPath}/`)) {
+            const mapped =
+              key === oldPath ? newPath : `${newPath}${key.slice(oldPath.length)}`;
+            tabCacheRef.current.delete(key);
+            tabCacheRef.current.set(mapped, val);
+          }
+        }
+        if (currentPathRef.current) {
+          if (currentPathRef.current === oldPath) {
+            currentPathRef.current = newPath;
+          } else if (currentPathRef.current.startsWith(`${oldPath}/`)) {
+            currentPathRef.current = `${newPath}${currentPathRef.current.slice(oldPath.length)}`;
+          }
+        }
       },
       replaceContentSilently(content: string) {
         const view = viewRef.current;
