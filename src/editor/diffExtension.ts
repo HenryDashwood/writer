@@ -157,6 +157,10 @@ export const diffOverlayField = StateField.define<DiffOverlayState>({
       }
     }
 
+    if (
+      hunks === value.hunks && comments === value.comments &&
+      focusedId === value.focusedId && focusedCommentId === value.focusedCommentId
+    ) return value;
     return { hunks, focusedId, comments, focusedCommentId };
   },
 });

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build --logLevel warn",
     "build:resources": "bun run scripts/prepare-resources.ts",
     "build:bundle": "bun run build && bun run build:resources",
     "typecheck": "tsc --noEmit",
@@ -14,7 +14,7 @@
     "tauri:build": "tauri build",
     "tauri:dmg": "tauri build --bundles dmg",
     "release:macos": "bash scripts/release-macos.sh",
-    "install:app": "tauri build --bundles app && touch src-tauri/target/.metadata_never_index && rm -rf /Applications/Writer.app && mv src-tauri/target/release/bundle/macos/Writer.app /Applications/Writer.app && bash -c 'LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister; find src-tauri/target -maxdepth 5 -name \"*.app\" -type d -print0 | while IFS= read -r -d \"\" app; do \"$LSREG\" -u \"$app\" 2>/dev/null || true; rm -rf \"$app\"; done; \"$LSREG\" -f /Applications/Writer.app 2>/dev/null || true'"
+    "install:app": "bash scripts/install-macos.sh"
   },
   "dependencies": {
     "@codemirror/commands": "^6.8",
@@ -52,5 +52,8 @@
     "@vitejs/plugin-react": "^4",
     "typescript": "^5.8",
     "vite": "^6"
+  },
+  "patchedDependencies": {
+    "estree-util-build-jsx@3.0.1": "patches/estree-util-build-jsx@3.0.1.patch"
   }
 }

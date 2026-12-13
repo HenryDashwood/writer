@@ -1,0 +1,19 @@
+diff --git a/lib/index.js b/lib/index.js
+index 66550c9d98e50c8ee96ce95e2f7230d6ad6ce8c8..67828b5e3750df450f669eaa1578b416e675e96e 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -24,12 +24,12 @@
+  * @property {Runtime | null | undefined} [runtime='classic']
+  *   Choose the runtime (default: `'classic'`).
+  *
+- *   Comment form: `@jsxRuntime theRuntime`.
++ *   Comment form: `&#64;jsxRuntime theRuntime`.
+  * @property {string | null | undefined} [importSource='react']
+  *   Place to import `jsx`, `jsxs`, `jsxDEV`, and `Fragment` from, when the
+  *   effective runtime is automatic (default: `'react'`).
+  *
+- *   Comment form: `@jsxImportSource theSource`.
++ *   Comment form: `&#64;jsxImportSource theSource`.
+  *
+  *   > 👉 **Note**: `/jsx-runtime` or `/jsx-dev-runtime` is appended to this
+  *   > provided source.

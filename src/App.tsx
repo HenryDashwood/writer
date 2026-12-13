@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Text } from "@codemirror/state";
+import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -121,6 +122,17 @@ const LEFT_WIDTH_STORAGE_KEY = "writer:left-width";
 const RIGHT_WIDTH_STORAGE_KEY = "writer:right-width";
 const EDITOR_WIDTH_STORAGE_KEY = "writer:editor-width";
 const OPEN_TABS_STORAGE_PREFIX = "writer:open-tabs:";
+
+// Keep word-count renders local to the label, even with a large file tree open.
+function WordCount({ ref }: { ref: React.Ref<(count: number) => void> }) {
+  const [count, setCount] = useState(0);
+  useImperativeHandle(ref, () => setCount, []);
+  return (
+    <span className="word-count">
+      {count > 0 ? `${count.toLocaleString()} words` : ""}
+    </span>
+  );
+}
 
 interface OpenTab {
   path: string;
@@ -372,7 +384,12 @@ export default function App() {
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [outline, setOutline] = useState<HeadingItem[]>([]);
   const [pageMetadata, setPageMetadata] = useState<PageMetadata | null>(null);
-  const [wordCount, setWordCount] = useState<number>(0);
+  const wordCountRef = useRef(0);
+  const updateCountLabel = useRef<((count: number) => void) | null>(null);
+  const setWordCount = useCallback((count: number) => {
+    wordCountRef.current = count;
+    updateCountLabel.current?.(count);
+  }, []);
   const [writerGuide, setWriterGuide] = useState<string | null>(null);
   const [writerGuidePath, setWriterGuidePath] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -523,7 +540,7 @@ export default function App() {
     void pushMdxBuffer(mdxServerUrl, activeFilePath, content).catch(() => {});
   }, [mdxServerUrl, activeFilePath, isMdxFile]);
 
-  const scheduleBufferSync = useCallback((text: string) => {
+  const scheduleBufferSync = useCallback((doc: Text) => {
     const url = mdxServerUrlRef.current;
     const file = activeFileRef.current;
     if (!url || !file || !file.toLowerCase().endsWith(".mdx")) return;
@@ -531,7 +548,7 @@ export default function App() {
       window.clearTimeout(bufferSyncTimerRef.current);
     }
     bufferSyncTimerRef.current = window.setTimeout(() => {
-      void pushMdxBuffer(url, file, text);
+      void pushMdxBuffer(url, file, doc.toString());
     }, 350);
   }, []);
 
@@ -915,6 +932,29 @@ export default function App() {
     }
   }, []);
 
+  // CodeMirror owns the active draft. Snapshot it immediately before
+  // switching documents, including files opened via Finder.
+  const snapshotActiveTab = useCallback(() => {
+    const currPath = activeFileRef.current;
+    if (!currPath || !editorRef.current) return;
+    const liveContent = editorRef.current.getContent();
+    const wordCount = wordCountRef.current;
+    const dirty = dirtyRef.current;
+    setOpenTabs((prev) =>
+      prev.map((t) =>
+        t.path === currPath
+          ? {
+              ...t,
+              content: liveContent,
+              wordCount,
+              dirty,
+              loaded: true,
+            }
+          : t,
+      ),
+    );
+  }, []);
+
   const openExternalPath = useCallback(
     async (rawPath: string) => {
       try {
@@ -937,6 +977,7 @@ export default function App() {
         }
 
         const doc = await readDocument(target.path, effectiveWs);
+        snapshotActiveTab();
         const nextTab: OpenTab = {
           path: doc.path,
           content: doc.content,
@@ -974,7 +1015,7 @@ export default function App() {
         setStatusMessage(`Could not open file: ${String(err)}`);
       }
     },
-    [loadWorkspace],
+    [loadWorkspace, snapshotActiveTab],
   );
 
   useEffect(() => {
@@ -1235,34 +1276,15 @@ export default function App() {
     }
   }, [loadWorkspace]);
 
-  const snapshotActiveTab = useCallback(() => {
-    const currPath = activeFileRef.current;
-    if (!currPath || !editorRef.current) return;
-    const liveContent = editorRef.current.getContent();
-    setOpenTabs((prev) =>
-      prev.map((t) =>
-        t.path === currPath
-          ? {
-              ...t,
-              content: liveContent,
-              dirty: dirtyRef.current,
-              loaded: true,
-            }
-          : t,
-      ),
-    );
-  }, []);
-
   const handleSelectFile = useCallback(
     async (path: string, opts?: { forceReload?: boolean }) => {
       if (path === activeFileRef.current && !opts?.forceReload) {
         return;
       }
 
-      snapshotActiveTab();
-
       const existing = openTabsRef.current.find((t) => t.path === path);
       if (existing && existing.loaded && !opts?.forceReload) {
+        snapshotActiveTab();
         setActiveFilePath(existing.path);
         localStorage.setItem(LAST_FILE_STORAGE_KEY, existing.path);
         setOutline(existing.outline);
@@ -1289,6 +1311,7 @@ export default function App() {
 
       try {
         const doc = await readDocument(path, workspacePathRef.current);
+        snapshotActiveTab();
         const loadedTab: OpenTab = {
           path: doc.path,
           content: doc.content,
@@ -2287,9 +2310,7 @@ export default function App() {
           {statusMessage && (
             <span className="status-text">{statusMessage}</span>
           )}
-          <span className="word-count">
-            {wordCount > 0 ? `${wordCount.toLocaleString()} words` : ""}
-          </span>
+          <WordCount ref={updateCountLabel} />
 
           {activeFilePath && isProseFile && (
             <div className="view-mode-group" role="group" aria-label="Editor view">
@@ -2694,21 +2715,11 @@ export default function App() {
                 filePath={activeFilePath}
                 forceSourceMode={isProseFile && sourceMode}
                 mdxIslandConfig={mdxIslandConfig}
-                onChange={(text) => {
-                  const wc = text.trim() ? text.trim().split(/\s+/).length : 0;
+                onChange={(doc, count) => {
+                  dirtyRef.current = true;
                   setDirty(true);
-                  setWordCount(wc);
-                  const curr = activeFileRef.current;
-                  if (curr) {
-                    setOpenTabs((prev) =>
-                      prev.map((t) =>
-                        t.path === curr
-                          ? { ...t, content: text, wordCount: wc, dirty: true }
-                          : t,
-                      ),
-                    );
-                  }
-                  scheduleBufferSync(text);
+                  setWordCount(count);
+                  scheduleBufferSync(doc);
                 }}
                 onSelectionChange={setActiveSelection}
                 onDiffStateChange={setDiffState}

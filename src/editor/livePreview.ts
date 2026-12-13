@@ -1,6 +1,7 @@
 import { syntaxTree } from "@codemirror/language";
 import {
   type EditorState,
+  type Transaction,
   Facet,
   type Range,
   StateField,
@@ -103,19 +104,6 @@ function ensureIslandResizeListener() {
       view.requestMeasure();
     }
   });
-}
-
-function selectionTouches(
-  state: EditorState,
-  from: number,
-  to: number,
-): boolean {
-  for (const range of state.selection.ranges) {
-    if (range.from <= to && range.to >= from) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function activeOverlayTouches(
@@ -1165,7 +1153,40 @@ function findNextHeading1(doc: EditorState["doc"], startLine: number): string | 
 
 const hiddenMark = Decoration.replace({});
 
-function buildLivePreviewDecorations(state: EditorState): DecorationSet {
+interface Preview {
+  decorations: DecorationSet;
+  cursorFrom: number;
+  cursorTo: number;
+  mapFrom: number;
+}
+
+function buildLivePreviewDecorations(state: EditorState): Preview {
+  // Intersect the intervals where every selection-dependent decision stays
+  // unchanged. Both endpoints of a Markdown construct count as inside it.
+  const { ranges, main } = state.selection;
+  let cursorFrom = 0;
+  let cursorTo = state.doc.length;
+  // Mapping decorations moves their ranges, but cannot rewrite positions
+  // captured inside widgets or update the contents of a revealed construct.
+  let mapFrom = 0;
+  function selectionTouches(from: number, to: number): boolean {
+    if (ranges.length !== 1 || !main.empty) {
+      return ranges.some((range) => range.from <= to && range.to >= from);
+    }
+    if (main.head < from) {
+      cursorTo = Math.min(cursorTo, from - 1);
+      return false;
+    }
+    if (main.head > to) {
+      cursorFrom = Math.max(cursorFrom, to + 1);
+      return false;
+    }
+    mapFrom = state.doc.length + 1;
+    cursorFrom = Math.max(cursorFrom, from);
+    cursorTo = Math.min(cursorTo, to);
+    return true;
+  }
+
   const doc = state.doc;
   const text = doc.toString();
   const islandCfg = state.facet(mdxIslandConfigFacet);
@@ -1190,7 +1211,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           const line = doc.line(ln);
           const isOpen = ln === startLine;
           const isClose = ln === endLine && endLine > startLine;
-          const active = selectionTouches(state, line.from, line.to);
+          const active = selectionTouches(line.from, line.to);
 
           let lineClass = "cm-md-codeblock";
           if (isOpen) {
@@ -1255,7 +1276,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           );
         }
 
-        if (!selectionTouches(state, line.from, line.to)) {
+        if (!selectionTouches(line.from, line.to)) {
           const match = /^(#{1,6}\s+)/.exec(line.text);
           if (match) {
             replacements.push({
@@ -1279,7 +1300,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
               Decoration.line({ class: "cm-md-quote" }).range(line.from),
             );
           }
-          if (!selectionTouches(state, line.from, line.to)) {
+          if (!selectionTouches(line.from, line.to)) {
             const m = /^(\s*>\s?)/.exec(line.text);
             if (m) {
               replacements.push({
@@ -1295,7 +1316,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
 
       if (name === "HorizontalRule") {
         const line = doc.lineAt(nFrom);
-        if (!selectionTouches(state, line.from, line.to)) {
+        if (!selectionTouches(line.from, line.to)) {
           replacements.push({
             from: line.from,
             to: line.to,
@@ -1309,7 +1330,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-strong" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(state, nFrom, nTo) && nTo - nFrom >= 4) {
+        if (!selectionTouches(nFrom, nTo) && nTo - nFrom >= 4) {
           replacements.push({ from: nFrom, to: nFrom + 2, deco: hiddenMark });
           replacements.push({ from: nTo - 2, to: nTo, deco: hiddenMark });
         }
@@ -1320,7 +1341,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-em" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(state, nFrom, nTo) && nTo - nFrom >= 2) {
+        if (!selectionTouches(nFrom, nTo) && nTo - nFrom >= 2) {
           replacements.push({ from: nFrom, to: nFrom + 1, deco: hiddenMark });
           replacements.push({ from: nTo - 1, to: nTo, deco: hiddenMark });
         }
@@ -1331,7 +1352,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-strike" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(state, nFrom, nTo) && nTo - nFrom >= 4) {
+        if (!selectionTouches(nFrom, nTo) && nTo - nFrom >= 4) {
           replacements.push({ from: nFrom, to: nFrom + 2, deco: hiddenMark });
           replacements.push({ from: nTo - 2, to: nTo, deco: hiddenMark });
         }
@@ -1343,7 +1364,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-code" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(state, nFrom, nTo)) {
+        if (!selectionTouches(nFrom, nTo)) {
           const raw = text.slice(nFrom, nTo);
           const ticks = raw.match(/^`+/)?.[0].length ?? 0;
           if (ticks > 0 && nTo - nFrom > ticks * 2) {
@@ -1375,7 +1396,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
               attributes: href ? linkMarkAttributes(href) : undefined,
             }).range(nFrom + 1, nFrom + closeBracket),
           );
-          if (!selectionTouches(state, nFrom, nTo)) {
+          if (!selectionTouches(nFrom, nTo)) {
             replacements.push({ from: nFrom, to: nFrom + 1, deco: hiddenMark });
             replacements.push({
               from: nFrom + closeBracket,
@@ -1398,7 +1419,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
                 attributes: linkMarkAttributes(href),
               }).range(nFrom + 1, nTo - 1),
             );
-            if (!selectionTouches(state, nFrom, nTo)) {
+            if (!selectionTouches(nFrom, nTo)) {
               replacements.push({
                 from: nFrom,
                 to: nFrom + 1,
@@ -1435,23 +1456,37 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     },
   });
 
-  const isInCode = (start: number, end: number) =>
-    codeRanges.some(([cFrom, cTo]) => start < cTo && end > cFrom);
+  // The tree walk emits disjoint code spans in document order. Find the
+  // first span ending after start instead of scanning all spans per line.
+  function isInCode(start: number, end: number): boolean {
+    let lo = 0;
+    let hi = codeRanges.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (codeRanges[mid][1] <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < codeRanges.length && codeRanges[lo][0] < end;
+  }
 
   // 2. Scan footnote definitions (`[^1]: ...`) and first references (`[^1]`) up front so
   //    footnote links can jump cleanly in both directions and show tooltips!
   const footnoteDefs = new Map<string, { offset: number; body: string }>();
   const footnoteFirstRef = new Map<string, number>();
 
-  for (let ln = 1; ln <= doc.lines; ln++) {
-    const line = doc.line(ln);
-    if (isInCode(line.from, line.to)) continue;
-    const defMatch = /^\[\^([^\]]+)\]:\s*(.*)$/.exec(line.text);
-    if (defMatch) {
-      footnoteDefs.set(defMatch[1], {
-        offset: line.from,
-        body: defMatch[2].trim(),
-      });
+  if (text.includes("[^")) {
+    // A footnote can point in either direction across the edit.
+    mapFrom = doc.length + 1;
+    for (let ln = 1; ln <= doc.lines; ln++) {
+      const line = doc.line(ln);
+      if (isInCode(line.from, line.to)) continue;
+      const defMatch = /^\[\^([^\]]+)\]:\s*(.*)$/.exec(line.text);
+      if (defMatch) {
+        footnoteDefs.set(defMatch[1], {
+          offset: line.from,
+          body: defMatch[2].trim(),
+        });
+      }
     }
   }
 
@@ -1470,7 +1505,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         const blockTo = doc.line(scan).to;
         const parsed = parseInlineYamlMeta(text.slice(blockFrom, blockTo));
         if (
-          !selectionTouches(state, blockFrom, blockTo) &&
+          !selectionTouches(blockFrom, blockTo) &&
           !activeOverlayTouches(state, blockFrom, blockTo)
         ) {
           const hasMeta =
@@ -1536,7 +1571,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           Decoration.line({ class: "cm-fn-def-line" }).range(line.from),
         );
       }
-      if (!selectionTouches(state, line.from, line.from + fnDef[1].length)) {
+      if (!selectionTouches(line.from, line.from + fnDef[1].length)) {
         const label = fnDef[2];
         replacements.push({
           from: line.from,
@@ -1634,7 +1669,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       const blockFrom = line.from;
       const blockTo = doc.line(endLn).to;
       if (
-        !selectionTouches(state, blockFrom, blockTo) &&
+        !selectionTouches(blockFrom, blockTo) &&
         !activeOverlayTouches(state, blockFrom, blockTo)
       ) {
         const parsed = parseInlineJsMeta(text.slice(blockFrom, blockTo));
@@ -1717,7 +1752,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           const tableFrom = line.from;
           const tableTo = doc.line(endLn).to;
           if (
-            !selectionTouches(state, tableFrom, tableTo) &&
+            !selectionTouches(tableFrom, tableTo) &&
             !activeOverlayTouches(state, tableFrom, tableTo)
           ) {
             replacements.push({
@@ -1744,7 +1779,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     const mdImg = /^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(
       line.text,
     );
-    if (mdImg && !selectionTouches(state, line.from, line.to)) {
+    if (mdImg && !selectionTouches(line.from, line.to)) {
       let src = mdImg[2];
       if (src.startsWith("/") && islandCfg.baseUrl) {
         src = `${islandCfg.baseUrl}${src}`;
@@ -1771,7 +1806,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
         islandCfg.enabled &&
         Boolean(islandCfg.baseUrl) &&
         Boolean(islandCfg.filePath) &&
-        !selectionTouches(state, block.from, block.to) &&
+        !selectionTouches(block.from, block.to) &&
         !activeOverlayTouches(state, block.from, block.to);
 
       if (canRenderIsland) {
@@ -1819,7 +1854,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           }).range(line.from),
         );
       }
-      if (!selectionTouches(state, line.from, markerEnd)) {
+      if (!selectionTouches(line.from, markerEnd)) {
         replacements.push({
           from: line.from,
           to: markerEnd,
@@ -1845,7 +1880,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           }).range(line.from),
         );
       }
-      if (!selectionTouches(state, line.from, markerEnd)) {
+      if (!selectionTouches(line.from, markerEnd)) {
         replacements.push({
           from: line.from,
           to: markerEnd,
@@ -1875,7 +1910,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
           }).range(line.from),
         );
       }
-      if (!selectionTouches(state, line.from, markerEnd)) {
+      if (!selectionTouches(line.from, markerEnd)) {
         if (indentEnd > line.from) {
           replacements.push({
             from: line.from,
@@ -1942,7 +1977,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     if (isInCode(mFrom, mTo) || isInHiddenMdx(mFrom, mTo)) continue;
     mathRanges.push([mFrom, mTo]);
     if (
-      !selectionTouches(state, mFrom, mTo) &&
+      !selectionTouches(mFrom, mTo) &&
       !activeOverlayTouches(state, mFrom, mTo)
     ) {
       replacements.push({
@@ -1955,8 +1990,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     }
   }
 
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] !== "$") continue;
+  for (let i = text.indexOf("$"); i !== -1; i = text.indexOf("$", i + 1)) {
     if (i > 0 && text[i - 1] === "\\") continue;
     if (text[i + 1] === "$" || !text[i + 1] || /\s/.test(text[i + 1])) continue;
 
@@ -1987,7 +2021,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
       ) {
         mathRanges.push([mFrom, mTo]);
         if (
-          !selectionTouches(state, mFrom, mTo) &&
+          !selectionTouches(mFrom, mTo) &&
           !activeOverlayTouches(state, mFrom, mTo)
         ) {
           replacements.push({
@@ -2020,7 +2054,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     if (!footnoteFirstRef.has(label)) {
       footnoteFirstRef.set(label, fFrom);
     }
-    if (!selectionTouches(state, fFrom, fTo)) {
+    if (!selectionTouches(fFrom, fTo)) {
       const def = footnoteDefs.get(label);
       replacements.push({
         from: fFrom,
@@ -2070,7 +2104,7 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
     ) {
       continue;
     }
-    if (!selectionTouches(state, jFrom, jTo)) {
+    if (!selectionTouches(jFrom, jTo)) {
       replacements.push({
         from: jFrom,
         to: jTo,
@@ -2087,30 +2121,94 @@ function buildLivePreviewDecorations(state: EditorState): DecorationSet {
   for (const r of replacements) {
     if (r.from < lastReplaceEnd || r.to <= r.from) continue;
     lastReplaceEnd = r.to;
+    if (r.deco === hiddenMark && doc.lineAt(r.from).to < r.to) {
+      mapFrom = Math.max(mapFrom, r.to);
+    }
+    const widget = r.deco.spec.widget;
+    if (
+      widget instanceof MarkdownTableWidget ||
+      widget instanceof MarkdownImageWidget ||
+      widget instanceof MdxIslandWidget ||
+      widget instanceof TaskCheckboxWidget ||
+      widget instanceof PageHeaderWidget
+    ) mapFrom = Math.max(mapFrom, r.to);
     finalRanges.push(r.deco.range(r.from, r.to));
   }
 
-  return Decoration.set(finalRanges, true);
+  return { decorations: Decoration.set(finalRanges, true), cursorFrom, cursorTo, mapFrom };
 }
 
-export const livePreviewPlugin = StateField.define<DecorationSet>({
-  create(state) {
-    return buildLivePreviewDecorations(state);
-  },
+// A single line of ordinary prose has no formatting of its own. Check both
+// parses so that adding syntax (or deleting it) always gets a fresh preview.
+function plainParagraph(state: EditorState, pos: number): boolean {
+  const tree = syntaxTree(state);
+  const line = state.doc.lineAt(pos);
+  if (tree.length < line.to) return false;
+  if (!/^\p{L}[\p{L}\p{M}\p{N} .,;:!?'"’“”()–-]*$/u.test(line.text) ||
+      /^import\s/.test(line.text)) return false;
+  const node = tree.resolve(line.from, 1);
+  return node.name === "Paragraph" && node.parent?.name === "Document" &&
+    !node.firstChild && node.from === line.from && node.to === line.to;
+}
+
+function mapProseEdit(value: Preview, tr: Transaction): Preview | null {
+  const before = tr.startState;
+  const after = tr.state;
+  if (before.selection.ranges.length !== 1 || !before.selection.main.empty ||
+      after.selection.ranges.length !== 1 || !after.selection.main.empty) return null;
+
+  // Long drafts are often only parsed up to a fixed distance past the
+  // viewport. Rebuild if parsing progressed independently of the edit.
+  const delta = after.doc.length - before.doc.length;
+  if (syntaxTree(before).length + delta !== syntaxTree(after).length) return null;
+
+  let changes = 0;
+  let from = 0, to = 0, end = 0;
+  tr.changes.iterChangedRanges((fromA, toA, _fromB, toB) => {
+    changes++;
+    from = fromA;
+    to = toA;
+    end = toB;
+  });
+  if (
+    changes !== 1 ||
+    from < value.mapFrom || from < value.cursorFrom || to > value.cursorTo ||
+    before.doc.lineAt(from).to < to || after.doc.lineAt(from).to < end ||
+    !plainParagraph(before, from) || !plainParagraph(after, from)
+  ) return null;
+
+  const cursorTo = value.cursorTo + delta;
+  const head = after.selection.main.head;
+  if (head < value.cursorFrom || head > cursorTo) return null;
+  return { ...value, cursorTo, decorations: value.decorations.map(tr.changes) };
+}
+
+export const livePreviewPlugin = StateField.define<Preview>({
+  create: buildLivePreviewDecorations,
   update(value, tr) {
-    const prevCfg = tr.startState.facet(mdxIslandConfigFacet);
-    const nextCfg = tr.state.facet(mdxIslandConfigFacet);
-    const prevDiff = tr.startState.field(diffOverlayField, false);
-    const nextDiff = tr.state.field(diffOverlayField, false);
+    const before = tr.startState;
+    const after = tr.state;
+    const prevDiff = before.field(diffOverlayField, false);
+    const nextDiff = after.field(diffOverlayField, false);
     if (
-      tr.docChanged ||
-      tr.selection ||
-      prevCfg !== nextCfg ||
-      prevDiff !== nextDiff
+      before.facet(mdxIslandConfigFacet) !== after.facet(mdxIslandConfigFacet) ||
+      prevDiff?.hunks !== nextDiff?.hunks ||
+      prevDiff?.comments !== nextDiff?.comments
     ) {
-      return buildLivePreviewDecorations(tr.state);
+      return buildLivePreviewDecorations(after);
     }
-    return value;
+    if (tr.docChanged) {
+      return mapProseEdit(value, tr) ?? buildLivePreviewDecorations(after);
+    }
+    if (syntaxTree(before) !== syntaxTree(after)) return buildLivePreviewDecorations(after);
+    if (!tr.selection || before.selection.eq(after.selection)) return value;
+    const { main, ranges } = after.selection;
+    if (
+      before.selection.ranges.length === 1 && before.selection.main.empty &&
+      ranges.length === 1 && main.empty &&
+      main.head >= value.cursorFrom && main.head <= value.cursorTo
+    ) return value;
+    return buildLivePreviewDecorations(after);
   },
-  provide: (field) => EditorView.decorations.from(field),
+  provide: (field) => EditorView.decorations.from(field, (preview) => preview.decorations),
 });

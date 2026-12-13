@@ -7,6 +7,7 @@ import {
 } from "@codemirror/commands";
 import {
   Compartment,
+  type Text,
   EditorState,
   StateEffect,
   StateField,
@@ -18,6 +19,7 @@ import {
   keymap,
   placeholder,
 } from "@codemirror/view";
+import { wordCountField } from "./wordCount";
 import { openExternalUrl } from "../api";
 import type { EditKind, ResolvedComment, ResolvedHunk } from "../types";
 import { extensionsForFile, getDocumentModeInfo } from "./codeMode";
@@ -110,7 +112,7 @@ interface EditorCanvasProps {
   filePath: string | null;
   forceSourceMode: boolean;
   mdxIslandConfig: MdxIslandConfig;
-  onChange: (content: string) => void;
+  onChange: (doc: Text, wordCount: number) => void;
   onSelectionChange?: (selection: SelectionSnapshot | null) => void;
   onDiffStateChange: (state: DiffOverlayState) => void;
   onFindStateChange?: (state: FindStateSnapshot) => void;
@@ -326,6 +328,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         },
         extensions: [
           history(),
+          wordCountField,
           islandCompartmentRef.current.of(
             mdxIslandConfigFacet.of(islandCfgRef.current),
           ),
@@ -457,7 +460,10 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
           }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged && !suppressChangeRef.current) {
-              onChangeRef.current(update.state.doc.toString());
+              onChangeRef.current(
+                update.state.doc,
+                update.state.field(wordCountField),
+              );
             }
             if (update.selectionSet && onSelectionRef.current) {
               const main = update.state.selection.main;
