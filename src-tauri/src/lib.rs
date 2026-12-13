@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 #[cfg(target_os = "macos")]
-use tauri::menu::{Menu, MenuItem, MenuItemKind};
+use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::diff::{DiffResolution, ProposedEdit, ResolveOptions};
@@ -531,22 +531,86 @@ pub fn run() {
     let builder = builder
         .menu(|app| {
             let menu = Menu::default(app)?;
-            // The first submenu on macOS is the application's menu.
-            if let Some(MenuItemKind::Submenu(writer)) = menu.items()?.into_iter().next() {
-                let check = MenuItem::with_id(
-                    app,
-                    CHECK_FOR_UPDATES,
-                    "Check for Updates…",
-                    !tauri::is_dev(),
-                    None::<&str>,
-                )?;
-                writer.insert(&check, 1)?;
+            for (index, item) in menu.items()?.into_iter().enumerate() {
+                let MenuItemKind::Submenu(submenu) = item else {
+                    continue;
+                };
+                if index == 0 {
+                    let check = MenuItem::with_id(
+                        app,
+                        CHECK_FOR_UPDATES,
+                        "Check for Updates…",
+                        !tauri::is_dev(),
+                        None::<&str>,
+                    )?;
+                    submenu.insert(&check, 1)?;
+                    submenu.insert(
+                        &MenuItem::with_id(
+                            app,
+                            "writer-settings",
+                            "Settings…",
+                            true,
+                            Some("CmdOrCtrl+,"),
+                        )?,
+                        2,
+                    )?;
+                } else if submenu.text()? == "File" {
+                    submenu.insert(
+                        &MenuItem::with_id(app, "writer-save", "Save", true, Some("CmdOrCtrl+S"))?,
+                        0,
+                    )?;
+                    submenu.insert(
+                        &MenuItem::with_id(
+                            app,
+                            "writer-switch-project",
+                            "Switch Project…",
+                            true,
+                            Some("Ctrl+R"),
+                        )?,
+                        1,
+                    )?;
+                } else if submenu.text()? == "View" {
+                    let width = Submenu::new(app, "Text Width", true)?;
+                    for (id, label) in [
+                        ("writer-narrow", "Narrow"),
+                        ("writer-default", "Default"),
+                        ("writer-wide", "Wide"),
+                        ("writer-full", "Full Width"),
+                        ("writer-custom", "Custom…"),
+                    ] {
+                        width.append(&MenuItem::with_id(app, id, label, true, None::<&str>)?)?;
+                    }
+                    submenu.insert(&width, 0)?;
+                    submenu.insert(
+                        &MenuItem::with_id(
+                            app,
+                            "writer-mdx",
+                            "Toggle Live MDX Components",
+                            true,
+                            None::<&str>,
+                        )?,
+                        1,
+                    )?;
+                    submenu.insert(
+                        &MenuItem::with_id(
+                            app,
+                            "writer-focus",
+                            "Toggle Distraction-Free Mode",
+                            true,
+                            Some("CmdOrCtrl+Shift+F"),
+                        )?,
+                        2,
+                    )?;
+                    submenu.insert(&PredefinedMenuItem::separator(app)?, 3)?;
+                }
             }
             Ok(menu)
         })
         .on_menu_event(|app, event| {
             if event.id() == CHECK_FOR_UPDATES {
                 let _ = app.emit_to("main", CHECK_FOR_UPDATES, ());
+            } else if event.id().as_ref().starts_with("writer-") {
+                let _ = app.emit_to("main", "writer-menu", event.id().as_ref());
             }
         });
 

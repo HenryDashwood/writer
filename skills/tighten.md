@@ -1,6 +1,6 @@
 ---
 name: Tighten
-description: Cut filler and untangle clunky phrasing while keeping your voice
+description: Cut filler and simplify phrasing
 order: 2
 allow_edits: true
 default_prompt: Tighten this draft — cut filler and awkward phrasing while preserving my voice.

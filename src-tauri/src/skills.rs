@@ -72,8 +72,9 @@ pub struct SkillsCatalog {
     pub workspace_skills_dir: Option<String>,
 }
 
-/// Copies any bundled default skills into the user's writable Application Support
-/// skills folder on first launch without overwriting user edits.
+const LEGACY_SOCRATIC: &str = include_str!("legacy-socratic.md");
+
+/// Seed missing skills and upgrade only an untouched copy of the old coach.
 fn seed_default_skills(bundled_dir: &Path, target_dir: &Path) {
     let Ok(entries) = fs::read_dir(bundled_dir) else {
         return;
@@ -87,6 +88,13 @@ fn seed_default_skills(bundled_dir: &Path, target_dir: &Path) {
         let dst = target_dir.join(entry.file_name());
         if !dst.exists() {
             let _ = fs::copy(&src, &dst);
+        } else if entry.file_name() == "socratic.md"
+            && !dst.is_symlink()
+            && fs::read_to_string(&dst).ok().as_deref() == Some(LEGACY_SOCRATIC)
+        {
+            if let Ok(tutor) = fs::read_to_string(&src) {
+                let _ = write_file_atomic(&dst, &tutor);
+            }
         }
     }
 }
@@ -529,6 +537,27 @@ mod tests {
         assert!(catalog.skills[0].allow_edits);
         assert!(!catalog.skills[3].allow_edits);
         assert_eq!(catalog.skills[4].runner, SkillRunner::Pangram);
+        assert_eq!(catalog.skills[5].name, "Socratic Tutor");
+        assert!(!catalog.skills[5].allow_edits);
+    }
+
+    #[test]
+    fn upgrades_only_the_unmodified_coach() {
+        let root = std::env::temp_dir().join(format!("magpie-tutor-{}", std::process::id()));
+        let bundled = root.join("bundled");
+        let target = root.join("target");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join("socratic.md");
+        fs::write(bundled.join("socratic.md"), "new tutor").unwrap();
+        fs::write(&path, LEGACY_SOCRATIC).unwrap();
+        seed_default_skills(&bundled, &target);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new tutor");
+        let custom = format!("{LEGACY_SOCRATIC}My custom instructions");
+        fs::write(&path, &custom).unwrap();
+        seed_default_skills(&bundled, &target);
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -8,6 +8,7 @@ import {
   ClipboardPaste,
   Copy,
   ExternalLink,
+  Ellipsis,
   FilePlus,
   FileText,
   Filter,
@@ -34,6 +35,7 @@ interface ContextMenuState {
   x: number;
   y: number;
   node: FileNode | null;
+  fromToolbar?: boolean;
 }
 
 interface ClipboardItem {
@@ -51,6 +53,7 @@ interface SidebarProps {
   showAllFiles: boolean;
   externalCreateTrigger: number;
   onToggleShowAllFiles: () => void;
+  onSwitchProject: () => void;
   onOpenFolder: () => void;
   onOpenParentFolder: () => void;
   onOpenRecentFolder: (path: string) => void;
@@ -189,6 +192,7 @@ export function Sidebar({
   showAllFiles,
   externalCreateTrigger,
   onToggleShowAllFiles,
+  onSwitchProject,
   onOpenFolder,
   onOpenParentFolder,
   onOpenRecentFolder,
@@ -210,6 +214,7 @@ export function Sidebar({
     collectDefaultExpanded(tree),
   );
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [creating, setCreating] = useState<InlineCreateRequest | null>(null);
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
@@ -228,6 +233,8 @@ export function Sidebar({
       setCreating(null);
       setRenamingPath(null);
       setSearchQuery("");
+      setSearchOpen(false);
+      setContextMenu(null);
     }
   }, [workspacePath, tree]);
 
@@ -510,90 +517,81 @@ export function Sidebar({
 
   return (
     <aside className="sidebar">
-      <div className="sidebar-header">
-        <span className="sidebar-title" title={workspacePath ?? undefined}>
-          {folderName ?? "Workspace"}
-        </span>
-        <div className="sidebar-toolbar">
-          {workspacePath && (
-            <>
-              <button
-                type="button"
-                className="icon-btn icon-btn-sm"
-                onClick={() => startCreate("file")}
-                title="New File (⌘N)"
-              >
-                <FilePlus size={14} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn icon-btn-sm"
-                onClick={() => startCreate("folder")}
-                title="New Folder"
-              >
-                <FolderPlus size={14} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn icon-btn-sm"
-                onClick={() => setExpandedDirs(new Set())}
-                title="Collapse All Folders"
-              >
-                <ChevronsDownUp size={14} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn icon-btn-sm"
-                onClick={onOpenParentFolder}
-                title="Open Parent Folder"
-              >
-                <ArrowUp size={13} />
-              </button>
-              <button
-                type="button"
-                className={`icon-btn icon-btn-sm ${!showAllFiles ? "is-on" : ""}`}
-                onClick={onToggleShowAllFiles}
-                title={
-                  !showAllFiles
-                    ? "Markdown/MDX filter ON (click to show all files)"
-                    : "Showing all files (click to filter to Markdown/MDX only)"
-                }
-              >
-                <Filter size={13} />
-              </button>
-            </>
-          )}
+      {workspacePath && (
+        <div className="sidebar-header" onContextMenu={(e) => openContextMenu(e, null)}>
           <button
             type="button"
-            className="icon-btn icon-btn-sm"
-            onClick={onOpenFolder}
-            title="Open Folder… (⌘O)"
+            className="sidebar-title"
+            title={`${workspacePath} · Switch Project (⌃R)`}
+            onClick={onSwitchProject}
           >
             <FolderOpen size={14} />
+            <span>{folderName}</span>
           </button>
+          <div className="sidebar-toolbar" data-active={searchOpen || !showAllFiles || !!contextMenu?.fromToolbar}>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm"
+              title="Filter files"
+              aria-expanded={searchOpen}
+              onClick={() => {
+                setSearchOpen(!searchOpen);
+                setSearchQuery("");
+              }}
+            >
+              <Search size={14} />
+            </button>
+            <button
+              type="button"
+              className={`icon-btn icon-btn-sm ${showAllFiles ? "" : "is-on"}`}
+              aria-expanded={!!contextMenu?.fromToolbar}
+              onMouseDown={(e) => e.stopPropagation()}
+              title={showAllFiles ? "Project actions" : "Project actions · Markdown files only"}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                setContextMenu(contextMenu?.fromToolbar ? null : {
+                  x: Math.max(6, rect.right - 180),
+                  y: rect.bottom,
+                  node: null,
+                  fromToolbar: true,
+                });
+              }}
+            >
+              <Ellipsis size={16} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
-      {workspacePath && (
+      {workspacePath && searchOpen && (
         <div className="sidebar-search">
           <Search size={12} className="sidebar-search-icon" />
           <input
+            autoFocus
             type="text"
             className="sidebar-search-input"
             placeholder="Filter files…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setSearchQuery("");
+                setSearchOpen(false);
+              }
+            }}
           />
-          {searchQuery && (
-            <button
-              type="button"
-              className="sidebar-search-clear"
-              onClick={() => setSearchQuery("")}
-              title="Clear filter"
-            >
-              <X size={12} />
-            </button>
-          )}
+          <button
+            type="button"
+            className="sidebar-search-clear"
+            onClick={() => {
+              setSearchQuery("");
+              setSearchOpen(false);
+            }}
+            title="Close filter"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
 
@@ -749,7 +747,7 @@ export function Sidebar({
                 type="button"
                 className="context-menu-item"
                 onClick={() => {
-                  const dir = contextMenu.node?.path ?? workspacePath;
+                  const dir = (contextMenu.fromToolbar ? selectedDir : contextMenu.node?.path) ?? workspacePath;
                   setContextMenu(null);
                   startCreate("file", dir);
                 }}
@@ -760,7 +758,7 @@ export function Sidebar({
                 type="button"
                 className="context-menu-item"
                 onClick={() => {
-                  const dir = contextMenu.node?.path ?? workspacePath;
+                  const dir = (contextMenu.fromToolbar ? selectedDir : contextMenu.node?.path) ?? workspacePath;
                   setContextMenu(null);
                   startCreate("folder", dir);
                 }}
@@ -925,6 +923,38 @@ export function Sidebar({
 
           {!contextMenu.node && workspacePath && (
             <>
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  setExpandedDirs(new Set());
+                  setSelectedDir(workspacePath);
+                }}
+              >
+                <ChevronsDownUp size={13} /> Collapse All Folders
+              </button>
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onToggleShowAllFiles();
+                }}
+              >
+                <Filter size={13} /> {showAllFiles ? "Show Markdown Only" : "Show All Files"}
+              </button>
+              <div className="context-menu-sep" />
+              <button
+                type="button"
+                className="context-menu-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onOpenParentFolder();
+                }}
+              >
+                <ArrowUp size={13} /> Open Parent Folder
+              </button>
               <button
                 type="button"
                 className="context-menu-item"

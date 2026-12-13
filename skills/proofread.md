@@ -1,6 +1,6 @@
 ---
 name: Proofread
-description: Typos, doubled words, and broken grammar only
+description: Fix typos and grammar
 order: 1
 allow_edits: true
 default_prompt: Proofread this draft (typos, doubled words, and broken grammar only).

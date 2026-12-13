@@ -1,6 +1,6 @@
 ---
 name: Pangram AI Check
-description: Scan document with Pangram and highlight AI-flagged sections
+description: Highlight passages flagged by Pangram
 order: 5
 allow_edits: false
 runner: pangram

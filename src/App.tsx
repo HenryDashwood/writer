@@ -1,23 +1,22 @@
+import { ProjectSwitcher } from "./components/ProjectSwitcher";
+import { projectTabs, recentProjectLimit } from "./projects";
 import type { Text } from "@codemirror/state";
-import { useImperativeHandle, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { useEffectEvent, useImperativeHandle, useLayoutEffect, useSyncExternalStore, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Code2,
   Download,
   FilePlus,
   FolderOpen,
-  Hexagon,
   Loader2,
-  Moon,
-  MoveHorizontal,
   PanelLeft,
   PanelRight,
   RefreshCw,
   Save,
-  Settings,
-  Sun,
   X,
 } from "lucide-react";
 import {
@@ -108,17 +107,26 @@ import type {
   SaveSkillInput,
   Skill,
   SkillsCatalog,
+  ThemePreference,
 } from "./types";
 
 const WORKSPACE_STORAGE_KEY = "writer:last-workspace";
+const PROJECT_ACTIVE_PREFIX = "writer:active-tab:";
 const LAST_FILE_STORAGE_KEY = "writer:last-file";
 const RECENT_WORKSPACES_KEY = "writer:recent-workspaces";
 const THEME_STORAGE_KEY = "writer:theme";
+const darkMode = window.matchMedia("(prefers-color-scheme: dark)");
+
+function subscribeToAppearance(onChange: () => void) {
+  darkMode.addEventListener("change", onChange);
+  return () => darkMode.removeEventListener("change", onChange);
+}
 const PROVIDER_STORAGE_KEY = "writer:provider";
 const MODEL_STORAGE_KEY = "writer:model";
 const EFFORT_STORAGE_KEY = "writer:effort";
 const CHAT_MODE_STORAGE_KEY = "writer:chat-mode";
 const LEFT_WIDTH_STORAGE_KEY = "writer:left-width";
+const ASSISTANT_OPEN_KEY = "writer:assistant-open";
 const RIGHT_WIDTH_STORAGE_KEY = "writer:right-width";
 const EDITOR_WIDTH_STORAGE_KEY = "writer:editor-width";
 const OPEN_TABS_STORAGE_PREFIX = "writer:open-tabs:";
@@ -201,7 +209,7 @@ function loadRecentWorkspaces(): string[] {
     const raw = localStorage.getItem(RECENT_WORKSPACES_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed)
-      ? parsed.filter((x): x is string => typeof x === "string").slice(0, 5)
+      ? parsed.filter((x): x is string => typeof x === "string").slice(0, recentProjectLimit)
       : [];
   } catch {
     return [];
@@ -211,7 +219,7 @@ function loadRecentWorkspaces(): string[] {
 function recordRecentWorkspace(path: string): string[] {
   const next = [path, ...loadRecentWorkspaces().filter((p) => p !== path)].slice(
     0,
-    5,
+    recentProjectLimit,
   );
   localStorage.setItem(RECENT_WORKSPACES_KEY, JSON.stringify(next));
   return next;
@@ -341,11 +349,27 @@ export default function App() {
   const cmdKFormRef = useRef<HTMLFormElement | null>(null);
   const cmdKInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [theme, setTheme] = useState<"light" | "dark">(() =>
-    localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light",
-  );
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() => {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === "light" || saved === "dark" ? saved : "system";
+  });
+  const systemDark = useSyncExternalStore(subscribeToAppearance, () => darkMode.matches);
+  const theme = themePreference === "system" ? (systemDark ? "dark" : "light") : themePreference;
+  const [focusMode, setFocusMode] = useState(false);
   const [showLeft, setShowLeft] = useState(true);
-  const [showRight, setShowRight] = useState(true);
+  const [showRight, setShowRight] = useState(
+    () => localStorage.getItem(ASSISTANT_OPEN_KEY) === "true",
+  );
+  const toggleAssistant = useCallback(() => {
+    if (focusMode) {
+      setFocusMode(false);
+      setShowRight(true);
+      return;
+    }
+    const next = !showRight;
+    localStorage.setItem(ASSISTANT_OPEN_KEY, String(next));
+    setShowRight(next);
+  }, [showRight, focusMode]);
   const [leftWidth, setLeftWidth] = useState<number>(() =>
     loadPanelWidth(
       LEFT_WIDTH_STORAGE_KEY,
@@ -365,12 +389,17 @@ export default function App() {
   const [editorWidthCh, setEditorWidthCh] = useState<number>(() =>
     loadEditorWidthCh(),
   );
-  const [widthMenuOpen, setWidthMenuOpen] = useState(false);
-  const widthMenuRef = useRef<HTMLDivElement | null>(null);
   const [resizingSide, setResizingSide] = useState<"left" | "right" | null>(
     null,
   );
 
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const openSwitcher = useCallback(() => {
+    setSwitchError(null);
+    setSwitcherOpen(true);
+  }, []);
   const [workspacePath, setWorkspacePath] = useState<string | null>(null);
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() =>
     loadRecentWorkspaces(),
@@ -572,10 +601,14 @@ export default function App() {
     ],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem(THEME_STORAGE_KEY, theme);
+    document.documentElement.style.colorScheme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem(THEME_STORAGE_KEY, themePreference);
+  }, [themePreference]);
 
   useEffect(() => {
     localStorage.setItem(PROVIDER_STORAGE_KEY, provider);
@@ -608,8 +641,11 @@ export default function App() {
   useEffect(() => {
     if (workspacePath && hydratedWorkspaceRef.current === workspacePath) {
       saveTabPaths(workspacePath, openTabs);
+      const key = PROJECT_ACTIVE_PREFIX + workspacePath;
+      if (activeFilePath) localStorage.setItem(key, activeFilePath);
+      else localStorage.removeItem(key);
     }
-  }, [openTabs, workspacePath]);
+  }, [openTabs, workspacePath, activeFilePath]);
 
   // Keep inline find highlights & match count in sync when switching tabs while ⌘F is open.
   useEffect(() => {
@@ -618,27 +654,6 @@ export default function App() {
       editorRef.current?.setFindOptions(findOptions);
     }
   }, [activeFilePath, findOpen, findOptions]);
-
-  useEffect(() => {
-    if (!widthMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (
-        widthMenuRef.current &&
-        !widthMenuRef.current.contains(e.target as Node)
-      ) {
-        setWidthMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setWidthMenuOpen(false);
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [widthMenuOpen]);
 
   const startResize = useCallback(
     (side: "left" | "right", startX: number) => {
@@ -889,8 +904,10 @@ export default function App() {
         localStorage.setItem(WORKSPACE_STORAGE_KEY, path);
         setRecentWorkspaces(recordRecentWorkspace(path));
         setStatusMessage(null);
+        return true;
       } catch (err) {
         setStatusMessage(`Could not open folder: ${String(err)}`);
+        return false;
       }
     },
     [],
@@ -1018,6 +1035,100 @@ export default function App() {
     [loadWorkspace, snapshotActiveTab],
   );
 
+  const clearEditorToEmpty = useCallback(() => {
+    setActiveFilePath(null);
+    localStorage.removeItem(LAST_FILE_STORAGE_KEY);
+    setOutline([]);
+    setPageMetadata(null);
+    setWordCount(0);
+    setWriterGuide(null);
+    setWriterGuidePath(null);
+    setDirty(false);
+    setExternalChange(null);
+    lastExternalDiskContentRef.current = null;
+    dismissedExternalContentRef.current = null;
+    setRejectedEdits([]);
+    setActiveSelection(null);
+    editorRef.current?.setDocument("", null, { preserveIfCached: false });
+  }, []);
+
+  const restoreProject = useCallback(async (
+    path: string,
+    fallback: string | null = null,
+    cancelled: () => boolean = () => false,
+  ) => {
+    const { tabs, active } = projectTabs(
+      path,
+      loadSavedTabPaths(path),
+      localStorage.getItem(PROJECT_ACTIVE_PREFIX + path) ?? fallback,
+    );
+    const opened = await loadWorkspace(path, showAllFilesRef.current, { skipHydrationMark: true });
+    if (!opened || cancelled()) return false;
+    setPassError(null);
+    setRejectedEdits([]);
+    setActiveSelection(null);
+    setExternalChange(null);
+    lastExternalDiskContentRef.current = null;
+    dismissedExternalContentRef.current = null;
+    setDocThreads([]);
+    setActiveThreadId(null);
+    // Keep inactive tabs lazy. If a draft was moved, try the next saved tab.
+    while (tabs.length) {
+      const target = active && tabs.includes(active) ? active : tabs[0];
+      const doc = await readDocument(target, path).catch(() => null);
+      if (cancelled()) return false;
+      if (!doc) {
+        tabs.splice(tabs.indexOf(target), 1);
+        continue;
+      }
+      hydratedWorkspaceRef.current = path;
+      const activeTab: OpenTab = {
+        path: doc.path,
+        content: doc.content,
+        outline: doc.outline,
+        metadata: doc.metadata,
+        wordCount: doc.word_count,
+        writerGuide: doc.writer_guide,
+        writerGuidePath: doc.writer_guide_path,
+        dirty: false,
+        loaded: true,
+      };
+      setOpenTabs(
+        tabs.map((p) =>
+          p === doc.path
+            ? activeTab
+            : {
+                path: p,
+                content: "",
+                outline: [],
+                metadata: null,
+                wordCount: 0,
+                writerGuide: null,
+                writerGuidePath: null,
+                dirty: false,
+                loaded: false,
+              },
+        ),
+      );
+      setActiveFilePath(doc.path);
+      setOutline(doc.outline);
+      setPageMetadata(doc.metadata);
+      setWordCount(doc.word_count);
+      setWriterGuide(doc.writer_guide);
+      setWriterGuidePath(doc.writer_guide_path);
+      setDirty(false);
+      localStorage.setItem(LAST_FILE_STORAGE_KEY, doc.path);
+      editorRef.current?.setDocument(doc.content, doc.path, { preserveIfCached: true });
+      return true;
+    }
+    if (active) flashStatus("Saved tabs could not be reopened.");
+    setShowLeft(true);
+    hydratedWorkspaceRef.current = path;
+    setOpenTabs([]);
+    clearEditorToEmpty();
+    return true;
+  }, [clearEditorToEmpty, flashStatus, loadWorkspace, setWordCount]);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -1033,71 +1144,7 @@ export default function App() {
 
       const saved = localStorage.getItem(WORKSPACE_STORAGE_KEY);
       if (!saved) return;
-      const savedTabs = loadSavedTabPaths(saved).filter((p) =>
-        p.startsWith(saved),
-      );
-      await loadWorkspace(saved, showAllFilesRef.current, {
-        skipHydrationMark: true,
-      });
-      if (cancelled) return;
-
-      const lastFile = localStorage.getItem(LAST_FILE_STORAGE_KEY);
-      const targetFile =
-        lastFile && lastFile.startsWith(saved)
-          ? lastFile
-          : savedTabs[0] ?? null;
-
-      if (targetFile) {
-        try {
-          const doc = await readDocument(targetFile, saved);
-          if (cancelled) return;
-          const activeTab: OpenTab = {
-            path: doc.path,
-            content: doc.content,
-            outline: doc.outline,
-            metadata: doc.metadata,
-            wordCount: doc.word_count,
-            writerGuide: doc.writer_guide,
-            writerGuidePath: doc.writer_guide_path,
-            dirty: false,
-            loaded: true,
-          };
-          const mergedPaths = savedTabs.includes(doc.path)
-            ? savedTabs
-            : [...savedTabs, doc.path];
-          hydratedWorkspaceRef.current = saved;
-          setOpenTabs(
-            mergedPaths.map((p) =>
-              p === doc.path
-                ? activeTab
-                : {
-                    path: p,
-                    content: "",
-                    outline: [],
-                    metadata: null,
-                    wordCount: 0,
-                    writerGuide: null,
-                    writerGuidePath: null,
-                    dirty: false,
-                    loaded: false,
-                  },
-            ),
-          );
-          setActiveFilePath(doc.path);
-          setOutline(doc.outline);
-          setPageMetadata(doc.metadata);
-          setWordCount(doc.word_count);
-          setWriterGuide(doc.writer_guide);
-          setWriterGuidePath(doc.writer_guide_path);
-          setDirty(false);
-          editorRef.current?.setDocument(doc.content, doc.path);
-        } catch {
-          hydratedWorkspaceRef.current = saved;
-          localStorage.removeItem(LAST_FILE_STORAGE_KEY);
-        }
-      } else {
-        hydratedWorkspaceRef.current = saved;
-      }
+      await restoreProject(saved, localStorage.getItem(LAST_FILE_STORAGE_KEY), () => cancelled);
     })();
 
     let unlistenExternal: (() => void) | null = null;
@@ -1113,7 +1160,7 @@ export default function App() {
       cancelled = true;
       unlistenExternal?.();
     };
-  }, [loadWorkspace, openExternalPath]);
+  }, [openExternalPath, restoreProject]);
 
   const reconcileDiskChange = useCallback(async () => {
     const targetPath = activeFileRef.current;
@@ -1265,16 +1312,45 @@ export default function App() {
     };
   }, []);
 
-  const handleOpenFolder = useCallback(async () => {
+  const switchProject = useCallback(async (requested?: string) => {
+    if (switching) return;
+    setSwitchError(null);
+    setSwitching(true);
     try {
-      const picked = await pickWorkspaceFolder();
-      if (picked) {
-        await loadWorkspace(picked);
+      const path = requested ?? await pickWorkspaceFolder();
+      if (!path) return;
+      if (path !== workspacePathRef.current) {
+        setSwitcherOpen(true);
+        const unsaved = openTabsRef.current.filter((tab) =>
+          tab.path === activeFileRef.current ? dirtyRef.current : tab.dirty,
+        );
+        if (unsaved.length || dirtyRef.current) {
+          const names = unsaved.map((tab) => tab.path.split("/").pop()).join(", ");
+          setSwitchError(`Save ${names || "your changes"} before switching projects.`);
+          return;
+        }
+        if (savingRef.current || runningPass) {
+          setSwitchError("Wait for the current task to finish before switching projects.");
+          return;
+        }
+        if (!(await restoreProject(path))) {
+          setSwitchError(`Could not open ${path}. Check the folder still exists and is accessible.`);
+          return;
+        }
+        setSettingsOpen(false);
+        setFocusMode(false);
+        setFindOpen(false);
+        setCmdKOpen(false);
       }
+      setSwitcherOpen(false);
+      requestAnimationFrame(() => editorRef.current?.focus());
     } catch (err) {
-      setStatusMessage(`Folder picker failed: ${String(err)}`);
+      setSwitcherOpen(true);
+      setSwitchError(String(err));
+    } finally {
+      setSwitching(false);
     }
-  }, [loadWorkspace]);
+  }, [restoreProject, runningPass, switching]);
 
   const handleSelectFile = useCallback(
     async (path: string, opts?: { forceReload?: boolean }) => {
@@ -1345,7 +1421,7 @@ export default function App() {
         setActiveSelection(null);
         setStatusMessage(null);
         editorRef.current?.setDocument(doc.content, doc.path, {
-          preserveIfCached: false,
+          preserveIfCached: existing?.loaded === false && !opts?.forceReload,
         });
       } catch (err) {
         // Remove stale unloaded tab if the file no longer exists on disk.
@@ -1357,23 +1433,6 @@ export default function App() {
     },
     [reconcileDiskChange, snapshotActiveTab],
   );
-
-  const clearEditorToEmpty = useCallback(() => {
-    setActiveFilePath(null);
-    localStorage.removeItem(LAST_FILE_STORAGE_KEY);
-    setOutline([]);
-    setPageMetadata(null);
-    setWordCount(0);
-    setWriterGuide(null);
-    setWriterGuidePath(null);
-    setDirty(false);
-    setExternalChange(null);
-    lastExternalDiskContentRef.current = null;
-    dismissedExternalContentRef.current = null;
-    setRejectedEdits([]);
-    setActiveSelection(null);
-    editorRef.current?.setDocument("", null, { preserveIfCached: false });
-  }, []);
 
   const closeTabPaths = useCallback(
     async (pathsToClose: string[], skipConfirm = false) => {
@@ -1724,6 +1783,44 @@ export default function App() {
     }
   }, [activeFilePath, flashStatus]);
 
+  const toggleFocusMode = useCallback(() => {
+    if (!activeFilePath || settingsOpen) return;
+    setFocusMode((value) => !value);
+    window.requestAnimationFrame(() => editorRef.current?.focus());
+  }, [activeFilePath, settingsOpen]);
+
+  const toggleSidebar = useCallback(() => {
+    setShowLeft((value) => focusMode || !value);
+    setFocusMode(false);
+  }, [focusMode]);
+
+  useEffect(() => {
+    if (!activeFilePath) setFocusMode(false);
+  }, [activeFilePath]);
+
+  const handleMenu = useEffectEvent((action: string) => {
+    if (switcherOpen) return;
+    switch (action) {
+      case "writer-switch-project": openSwitcher(); break;
+      case "writer-focus": toggleFocusMode(); break;
+      case "writer-settings": setSettingsOpen(true); break;
+      case "writer-save":
+        if (!settingsOpen && dirty && !savingRef.current) void handleSave();
+        break;
+      case "writer-mdx": setInlineIslandsEnabled((value) => !value); break;
+      case "writer-narrow": setEditorWidthCh(56); break;
+      case "writer-default": setEditorWidthCh(DEFAULT_EDITOR_WIDTH_CH); break;
+      case "writer-wide": setEditorWidthCh(84); break;
+      case "writer-full": setEditorWidthCh(0); break;
+      case "writer-custom": handleOpenSettings("editor"); break;
+    }
+  });
+
+  useEffect(() => {
+    const listener = listen<string>("writer-menu", ({ payload }) => handleMenu(payload));
+    return () => { void listener.then((unlisten) => unlisten()); };
+  }, []);
+
   const handleReloadFromDisk = useCallback(async () => {
     if (activeFilePath) {
       await handleSelectFile(activeFilePath, { forceReload: true });
@@ -1819,6 +1916,7 @@ export default function App() {
           : [],
       );
       setPassError(null);
+      setFocusMode(false);
       setShowRight(true);
 
       // Respect dialogue engineering curation: exclude hidden messages and lift pinned notes.
@@ -2170,8 +2268,11 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (e.metaKey && e.key === ",") {
+      if (e.defaultPrevented || switcherOpen) return;
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        openSwitcher();
+      } else if (e.metaKey && e.key === ",") {
         e.preventDefault();
         setSettingsOpen((v) => !v);
       } else if (e.key === "Escape" && settingsOpen) {
@@ -2179,16 +2280,16 @@ export default function App() {
         setSettingsOpen(false);
       } else if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        setShowLeft((v) => !v);
+        toggleSidebar();
       } else if (e.metaKey && e.altKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        setShowRight((v) => !v);
+        toggleAssistant();
       } else if (e.metaKey && e.key === "\\") {
         e.preventDefault();
-        setShowLeft((v) => !v);
+        toggleSidebar();
       } else if (e.metaKey && !e.altKey && e.key.toLowerCase() === "l") {
         e.preventDefault();
-        setShowRight((v) => !v);
+        toggleAssistant();
       } else if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "w") {
         if (activeFileRef.current) {
           e.preventDefault();
@@ -2219,6 +2320,9 @@ export default function App() {
             void handleSelectFile(tabs[idx].path);
           }
         }
+      } else if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        toggleFocusMode();
       } else if (e.metaKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         handleOpenFind(e.altKey);
@@ -2230,10 +2334,11 @@ export default function App() {
         handleOpenCmdK();
       } else if (e.metaKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        void handleOpenFolder();
+        void switchProject();
       } else if (e.metaKey && e.key.toLowerCase() === "n") {
         if (workspacePathRef.current) {
           e.preventDefault();
+          setFocusMode(false);
           setShowLeft(true);
           setCreateFileTrigger((n) => n + 1);
         }
@@ -2243,6 +2348,9 @@ export default function App() {
       } else if (e.key === "Escape" && findOpen) {
         e.preventDefault();
         handleCloseFind();
+      } else if (e.key === "Escape" && focusMode && !e.isComposing) {
+        e.preventDefault();
+        toggleFocusMode();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -2255,17 +2363,20 @@ export default function App() {
     handleCloseTab,
     handleOpenCmdK,
     handleOpenFind,
-    handleOpenFolder,
+    switchProject,
+    openSwitcher,
+    switcherOpen,
+    toggleAssistant,
+    toggleSidebar,
+    toggleFocusMode,
+    focusMode,
     handleSelectFile,
     handleStepTab,
     settingsOpen,
   ]);
 
-  const fileName = activeFilePath
-    ? activeFilePath.split("/").slice(-2).join("/")
-    : "Writer";
-
-  const docMode = getDocumentModeInfo(activeFilePath);
+  const projectName = workspacePath?.split("/").filter(Boolean).pop() ?? workspacePath;
+  const parentFolder = activeFilePath?.slice(0, activeFilePath.lastIndexOf("/"));
 
   const focusedHunkIndex = diffState.hunks.findIndex(
     (h) => h.id === diffState.focusedId,
@@ -2275,7 +2386,7 @@ export default function App() {
 
   return (
     <div
-      className={`app-shell ${resizingSide ? "is-resizing" : ""}`}
+      className={`app-shell ${focusMode && !settingsOpen ? "focus-mode" : ""} ${resizingSide ? "is-resizing" : ""}`}
       style={
         {
           "--left-sidebar-width": `${leftWidth}px`,
@@ -2285,23 +2396,41 @@ export default function App() {
         } as React.CSSProperties
       }
     >
+      {switcherOpen && (
+        <ProjectSwitcher
+          recent={recentWorkspaces}
+          current={workspacePath}
+          busy={switching}
+          error={switchError}
+          onChoose={(path) => void switchProject(path)}
+          onClose={() => setSwitcherOpen(false)}
+        />
+      )}
       <header className="topbar" data-tauri-drag-region>
-        <div className="topbar-left" data-tauri-drag-region>
+        {settingsOpen && <span className="file-title" data-tauri-drag-region>Settings</span>}
+        <div className="topbar-left" data-tauri-drag-region hidden={settingsOpen}>
           <button
             type="button"
             className={`icon-btn ${showLeft ? "is-on" : ""}`}
-            onClick={() => setShowLeft((v) => !v)}
+            onClick={toggleSidebar}
             title="Toggle Sidebar (⌘B)"
           >
             <PanelLeft size={16} />
           </button>
-          <span className="file-title" data-tauri-drag-region>
-            {fileName}
-            {activeFilePath && (
-              <span className="lang-badge">{docMode.label}</span>
-            )}
-            {dirty && <span className="dirty-dot" title="Unsaved changes" />}
-          </span>
+          <button
+            type="button"
+            className="project-title"
+            title="Switch Project… (⌃R)"
+            onClick={openSwitcher}
+          >
+            <span>{projectName ?? "Open Project"}</span>
+            <ChevronDown size={12} />
+          </button>
+          {parentFolder && parentFolder !== workspacePath && (
+            <span className="project-parent" data-tauri-drag-region title={parentFolder}>
+              /  {parentFolder.split("/").pop()}
+            </span>
+          )}
         </div>
 
         <div className="topbar-spacer" data-tauri-drag-region />
@@ -2310,110 +2439,20 @@ export default function App() {
           {statusMessage && (
             <span className="status-text">{statusMessage}</span>
           )}
-          <WordCount ref={updateCountLabel} />
+          <span hidden={settingsOpen}><WordCount ref={updateCountLabel} /></span>
 
-          {activeFilePath && isProseFile && (
-            <div className="view-mode-group" role="group" aria-label="Editor view">
-              <button
-                type="button"
-                className={`view-mode-btn ${sourceMode ? "is-on" : ""}`}
-                onClick={() => setSourceMode((v) => !v)}
-                title={
-                  sourceMode
-                    ? "Raw Markdown/MDX source ON (click for Live Preview)"
-                    : "Switch to raw Markdown/MDX source"
-                }
-              >
-                <Code2 size={13} />
-              </button>
-              {isMdxFile && !sourceMode && (
-                <button
-                  type="button"
-                  className={`view-mode-btn ${inlineIslandsEnabled ? "is-on" : ""}`}
-                  onClick={() => setInlineIslandsEnabled((v) => !v)}
-                  title={
-                    inlineIslandsEnabled
-                      ? "Live inline MDX components ON (click for compact pills)"
-                      : "Live inline MDX components OFF (click to render live inline)"
-                  }
-                >
-                  <Hexagon size={13} />
-                </button>
-              )}
-              <div className="width-popover-anchor" ref={widthMenuRef}>
-                <button
-                  type="button"
-                  className={`view-mode-btn ${widthMenuOpen ? "is-on" : ""}`}
-                  onClick={() => setWidthMenuOpen((v) => !v)}
-                  title={`Text width (${editorWidthCh === 0 ? "Full" : `${editorWidthCh}ch`})`}
-                >
-                  <MoveHorizontal size={13} />
-                </button>
-                {widthMenuOpen && (
-                  <div className="width-popover" role="dialog" aria-label="Text width">
-                    <div className="width-popover-header">
-                      <span>Text width</span>
-                      <span className="width-popover-value">
-                        {editorWidthCh === 0 ? "Full" : `${editorWidthCh}ch`}
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      className="width-slider"
-                      min={MIN_EDITOR_WIDTH_CH}
-                      max={MAX_EDITOR_WIDTH_CH}
-                      step={2}
-                      value={
-                        editorWidthCh === 0
-                          ? MAX_EDITOR_WIDTH_CH
-                          : editorWidthCh
-                      }
-                      onChange={(e) => setEditorWidthCh(Number(e.target.value))}
-                    />
-                    <div className="width-presets">
-                      {(
-                        [
-                          { label: "Narrow", val: 56 },
-                          { label: "Default", val: 68 },
-                          { label: "Wide", val: 84 },
-                          { label: "Full", val: 0 },
-                        ] as const
-                      ).map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          className={`width-preset-btn ${editorWidthCh === preset.val ? "is-on" : ""}`}
-                          onClick={() => setEditorWidthCh(preset.val)}
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {activeFilePath && (
+          {activeFilePath && isProseFile && !settingsOpen && (
             <button
               type="button"
-              className="icon-btn"
-              onClick={handleSave}
-              disabled={!dirty}
-              title="Save (⌘S)"
+              className={`icon-btn ${sourceMode ? "is-on" : ""}`}
+              onClick={() => setSourceMode((v) => !v)}
+              aria-pressed={sourceMode}
+              aria-label="Source mode"
+              title={sourceMode ? "Show live preview" : "Show source"}
             >
-              <Save size={15} />
+              <Code2 size={16} />
             </button>
           )}
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-            title="Toggle light/dark paper"
-          >
-            {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
-          </button>
           {(updates.state.status === "available" || updates.state.status === "installed") && (
             <button
               type="button"
@@ -2427,17 +2466,10 @@ export default function App() {
           )}
           <button
             type="button"
-            className={`icon-btn ${settingsOpen ? "is-on" : ""}`}
-            onClick={() => setSettingsOpen((v) => !v)}
-            title="Settings (⌘,)"
-          >
-            <Settings size={15} />
-          </button>
-          <button
-            type="button"
             className={`icon-btn ${showRight ? "is-on" : ""}`}
-            onClick={() => setShowRight((v) => !v)}
-            title="Toggle Editor Panel (⌘L / ⌥⌘B)"
+            hidden={settingsOpen}
+            onClick={toggleAssistant}
+            title="Toggle Assistant (⌘L / ⌥⌘B)"
           >
             <PanelRight size={16} />
           </button>
@@ -2510,8 +2542,8 @@ export default function App() {
           effort={effort}
           onEffortChange={setEffort}
           providerStatus={providerStatus}
-          theme={theme}
-          onThemeChange={setTheme}
+          theme={themePreference}
+          onThemeChange={setThemePreference}
           editorWidthCh={editorWidthCh}
           onEditorWidthChange={setEditorWidthCh}
           showAllFiles={showAllFiles}
@@ -2543,16 +2575,17 @@ export default function App() {
         {showLeft && (
           <Sidebar
             workspacePath={workspacePath}
-            recentWorkspaces={recentWorkspaces}
+            recentWorkspaces={recentWorkspaces.slice(0, 5)}
             tree={tree}
             activeFilePath={activeFilePath}
             outline={outline}
             showAllFiles={showAllFiles}
             externalCreateTrigger={createFileTrigger}
             onToggleShowAllFiles={() => void handleToggleShowAllFiles()}
-            onOpenFolder={() => void handleOpenFolder()}
+            onSwitchProject={openSwitcher}
+            onOpenFolder={() => void switchProject()}
             onOpenParentFolder={() => void handleOpenParentFolder()}
-            onOpenRecentFolder={(p) => void loadWorkspace(p)}
+            onOpenRecentFolder={(p) => void switchProject(p)}
             onRefreshWorkspace={() => void handleRefreshWorkspace()}
             onSelectFile={(p) => void handleSelectFile(p)}
             onSelectHeading={(offset) =>
@@ -2697,7 +2730,7 @@ export default function App() {
                   <button
                     type="button"
                     className="small-btn"
-                    onClick={() => void handleOpenFolder()}
+                    onClick={() => void switchProject()}
                   >
                     <FolderOpen size={13} /> Open Folder (⌘O)
                   </button>
@@ -2727,8 +2760,8 @@ export default function App() {
                 onSaveShortcut={handleSave}
                 onCmdKShortcut={handleOpenCmdK}
                 onFindShortcut={handleOpenFind}
-                onToggleLeftShortcut={() => setShowLeft((v) => !v)}
-                onToggleRightShortcut={() => setShowRight((v) => !v)}
+                onToggleLeftShortcut={toggleSidebar}
+                onToggleRightShortcut={toggleAssistant}
                 onCloseTabShortcut={() => {
                   if (activeFileRef.current) {
                     handleCloseTab(activeFileRef.current);
@@ -2807,7 +2840,7 @@ export default function App() {
             className={`panel-resizer ${resizingSide === "right" ? "is-active" : ""}`}
             role="separator"
             aria-orientation="vertical"
-            aria-label="Resize editor panel"
+            aria-label="Resize assistant"
             title="Drag to resize · Double-click to reset"
             onMouseDown={(e) => {
               e.preventDefault();
@@ -2850,9 +2883,10 @@ export default function App() {
             onTogglePinMessage={handleTogglePinMessage}
             onToggleHideMessage={handleToggleHideMessage}
             onEditMessage={handleEditMessage}
-            onFocusHunk={(id) => editorRef.current?.focusHunk(id)}
-            onAcceptHunk={(id) => editorRef.current?.acceptHunk(id)}
-            onRejectHunk={(id) => editorRef.current?.rejectHunk(id)}
+            onFocusHunk={(id) => {
+              editorRef.current?.focusHunk(id);
+              editorRef.current?.focus();
+            }}
             onAcceptKind={(kind) => editorRef.current?.acceptHunksByKind(kind)}
             onAcceptAll={() => editorRef.current?.acceptAllHunks()}
             onRejectAll={() => editorRef.current?.rejectAllHunks()}

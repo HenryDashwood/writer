@@ -1,6 +1,6 @@
 ---
 name: Line Edit
-description: Localized clarity, rhythm, and transitions
+description: Improve clarity, rhythm and flow
 order: 3
 allow_edits: true
 default_prompt: Do a surgical line edit for clarity, rhythm, and transitions.

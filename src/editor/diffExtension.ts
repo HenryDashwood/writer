@@ -42,21 +42,15 @@ export const removeCommentEffect = StateEffect.define<string>();
 export const focusCommentEffect = StateEffect.define<string | null>();
 
 function nextFocusId(
-  hunks: ActiveHunk[],
-  removedIds: Set<string>,
-  previousFocus: string | null,
+  previous: ActiveHunk[],
+  remaining: ActiveHunk[],
+  focusedId: string | null,
 ): string | null {
-  const remaining = hunks.filter((h) => !removedIds.has(h.id));
-  if (remaining.length === 0) return null;
-  if (previousFocus && !removedIds.has(previousFocus)) return previousFocus;
-
-  const oldIdx = hunks.findIndex((h) => h.id === previousFocus);
-  if (oldIdx >= 0) {
-    for (let i = oldIdx + 1; i < hunks.length; i++) {
-      if (!removedIds.has(hunks[i].id)) return hunks[i].id;
-    }
-  }
-  return remaining[0].id;
+  if (!remaining.length) return null;
+  const index = previous.findIndex((h) => h.id === focusedId);
+  if (index < 0) return remaining[0].id;
+  const ids = new Set(remaining.map((h) => h.id));
+  return previous.find((h, i) => i >= index && ids.has(h.id))?.id ?? remaining[0].id;
 }
 
 export const diffOverlayField = StateField.define<DiffOverlayState>({
@@ -90,10 +84,11 @@ export const diffOverlayField = StateField.define<DiffOverlayState>({
             remapped.push({ ...hunk, from: newFrom, to: newTo });
           }
         }
-        hunks = remapped;
-        if (focusedId && !hunks.some((h) => h.id === focusedId)) {
-          focusedId = hunks[0]?.id ?? null;
+        // Accepting an edit removes its range before the explicit removal effect.
+        if (focusedId && remapped.length !== hunks.length) {
+          focusedId = nextFocusId(hunks, remapped, focusedId);
         }
+        hunks = remapped;
       }
 
       if (comments.length > 0) {
@@ -127,14 +122,11 @@ export const diffOverlayField = StateField.define<DiffOverlayState>({
             to: h.utf16_end,
           }));
         focusedId = hunks[0]?.id ?? null;
-      } else if (effect.is(removeHunkEffect)) {
-        const removed = new Set([effect.value]);
-        focusedId = nextFocusId(hunks, removed, focusedId);
-        hunks = hunks.filter((h) => !removed.has(h.id));
-      } else if (effect.is(removeHunksEffect)) {
-        const removed = new Set(effect.value);
-        focusedId = nextFocusId(hunks, removed, focusedId);
-        hunks = hunks.filter((h) => !removed.has(h.id));
+      } else if (effect.is(removeHunkEffect) || effect.is(removeHunksEffect)) {
+        const removed = new Set(effect.is(removeHunkEffect) ? [effect.value] : effect.value);
+        const remaining = hunks.filter((h) => !removed.has(h.id));
+        focusedId = nextFocusId(hunks, remaining, focusedId);
+        hunks = remaining;
       } else if (effect.is(focusHunkEffect)) {
         focusedId = effect.value;
       } else if (effect.is(setCommentsEffect)) {
@@ -334,6 +326,12 @@ export function stepHunk(view: EditorView, delta: 1 | -1): boolean {
   return true;
 }
 
+function scrollToFocusedEdit(view: EditorView): void {
+  const { hunks, focusedId } = view.state.field(diffOverlayField);
+  const next = hunks.find((h) => h.id === focusedId);
+  if (next) view.dispatch({ effects: EditorView.scrollIntoView(next.from, { y: "center" }) });
+}
+
 export function acceptHunk(view: EditorView, hunkId: string): boolean {
   const { hunks } = view.state.field(diffOverlayField);
   const hunk = hunks.find((h) => h.id === hunkId);
@@ -344,17 +342,7 @@ export function acceptHunk(view: EditorView, hunkId: string): boolean {
     effects: removeHunkEffect.of(hunk.id),
   });
 
-  const nextId = view.state.field(diffOverlayField).focusedId;
-  if (nextId) {
-    const next = view.state
-      .field(diffOverlayField)
-      .hunks.find((h) => h.id === nextId);
-    if (next) {
-      view.dispatch({
-        effects: EditorView.scrollIntoView(next.from, { y: "center" }),
-      });
-    }
-  }
+  scrollToFocusedEdit(view);
   return true;
 }
 
@@ -365,6 +353,7 @@ export function rejectHunk(view: EditorView, hunkId: string): boolean {
   view.dispatch({
     effects: removeHunkEffect.of(hunkId),
   });
+  scrollToFocusedEdit(view);
   return true;
 }
 
@@ -381,6 +370,7 @@ export function acceptHunksByKind(view: EditorView, kind: EditKind): boolean {
     })),
     effects: removeHunksEffect.of(matching.map((h) => h.id)),
   });
+  scrollToFocusedEdit(view);
   return true;
 }
 

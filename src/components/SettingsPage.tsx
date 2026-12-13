@@ -32,6 +32,7 @@ import type {
   Skill,
   SkillRunner,
   SkillsCatalog,
+  ThemePreference,
   SkillSource,
 } from "../types";
 
@@ -53,8 +54,8 @@ interface SettingsPageProps {
   effort: EffortLevel;
   onEffortChange: (effort: EffortLevel) => void;
   providerStatus: ProviderStatus | null;
-  theme: "light" | "dark";
-  onThemeChange: (theme: "light" | "dark") => void;
+  theme: ThemePreference;
+  onThemeChange: (theme: ThemePreference) => void;
   editorWidthCh: number;
   onEditorWidthChange: (ch: number) => void;
   showAllFiles: boolean;
@@ -418,7 +419,7 @@ export function SettingsPage({
             onClick={() => onSectionChange("prompts")}
           >
             <FileCode2 size={14} />
-            <span>System Prompts</span>
+            <span>Instructions</span>
           </button>
 
           <button
@@ -427,7 +428,7 @@ export function SettingsPage({
             onClick={() => onSectionChange("models")}
           >
             <Cpu size={14} />
-            <span>Models &amp; Keys</span>
+            <span>Models &amp; connections</span>
           </button>
 
           <button
@@ -436,7 +437,7 @@ export function SettingsPage({
             onClick={() => onSectionChange("editor")}
           >
             <SlidersHorizontal size={14} />
-            <span>Editor &amp; Theme</span>
+            <span>Editor &amp; appearance</span>
           </button>
         </div>
 
@@ -452,8 +453,7 @@ export function SettingsPage({
               <div>
                 <h1 className="settings-h1">Skills</h1>
                 <p className="settings-lead">
-                  Markdown files invoked with <code>/</code> in chat. Edit any
-                  skill’s prompt right here — changes save directly to disk.
+                  Type <code>/</code> in the assistant to use a skill.
                 </p>
               </div>
               <div className="settings-header-actions">
@@ -532,7 +532,7 @@ export function SettingsPage({
               <div className="skill-editor-card">
                 <div className="skill-form-grid">
                   <label className="settings-field">
-                    <span className="settings-label">Command slug</span>
+                    <span className="settings-label">Command</span>
                     <div className="slug-input-wrap">
                       <span className="slug-prefix">/</span>
                       <input
@@ -571,7 +571,7 @@ export function SettingsPage({
                       <option value="app">App (skills/)</option>
                       <option value="workspace" disabled={!workspacePath}>
                         Workspace (.writer/skills/)
-                        {!workspacePath ? " — open a folder" : ""}
+                        {!workspacePath ? " (open a folder first)" : ""}
                       </option>
                     </select>
                   </label>
@@ -632,15 +632,14 @@ export function SettingsPage({
                       Allow inline text edits
                     </div>
                     <div className="settings-toggle-sub">
-                      When off, Rust hard-enforces zero edits (margin notes and
-                      chat replies only, like <code>/critique</code>).
+                      When off, this skill can only reply in chat or leave margin notes.
                     </div>
                   </div>
                 </label>
 
                 <label className="settings-field settings-field-grow">
                   <span className="settings-label">
-                    Skill prompt / instructions (Markdown sent to the model)
+                    Skill instructions
                   </span>
                   <textarea
                     className="settings-textarea"
@@ -719,11 +718,9 @@ export function SettingsPage({
           <div className="settings-scroll-pane">
             <div className="settings-section-header">
               <div>
-                <h1 className="settings-h1">System Prompts &amp; Guardrails</h1>
+                <h1 className="settings-h1">Instructions</h1>
                 <p className="settings-lead">
-                  Every prompt wrapped around your conversations,{" "}
-                  <code>/skills</code>, and <code>⌘K</code> edits. Nothing is
-                  hidden.
+                  Choose how the assistant responds to questions and suggests edits.
                 </p>
               </div>
               <div className="settings-header-actions">
@@ -756,9 +753,9 @@ export function SettingsPage({
             <div className="settings-card-stack">
               <div className="settings-card">
                 <label className="settings-field">
-                  <span className="settings-label">Editorial Persona</span>
+                  <span className="settings-label">Editorial style</span>
                   <span className="settings-sub">
-                    Prepended to every request across all skills and modes.
+                    Applies to all skills and modes.
                   </span>
                   <textarea
                     className="settings-textarea"
@@ -774,11 +771,10 @@ export function SettingsPage({
               <div className="settings-card">
                 <label className="settings-field">
                   <span className="settings-label">
-                    Craft Mode Rules (Solveit / Socratic)
+                    Craft mode
                   </span>
                   <span className="settings-sub">
-                    Active in <strong>Craft</strong> mode: human-in-the-loop
-                    coaching with Rust-enforced zero automatic rewrites.
+                    Ask questions and leave comments without rewriting the draft.
                   </span>
                   <textarea
                     className="settings-textarea"
@@ -794,7 +790,7 @@ export function SettingsPage({
               <div className="settings-card">
                 <label className="settings-field">
                   <span className="settings-label">
-                    Standard Conversation Rules
+                    Standard mode
                   </span>
                   <span className="settings-sub">
                     Used in <strong>Standard</strong> mode when chatting without
@@ -813,10 +809,9 @@ export function SettingsPage({
 
               <div className="settings-card">
                 <label className="settings-field">
-                  <span className="settings-label">Concise Mode Rules</span>
+                  <span className="settings-label">Concise mode</span>
                   <span className="settings-sub">
-                    Used in <strong>Concise</strong> mode for ultra-terse,
-                    zero-preamble replies.
+                    Keep answers short and direct.
                   </span>
                   <textarea
                     className="settings-textarea"
@@ -832,7 +827,7 @@ export function SettingsPage({
               <div className="settings-card">
                 <label className="settings-field">
                   <span className="settings-label">
-                    ⌘K Targeted Edit Rules
+                    Selection edits (⌘K)
                   </span>
                   <span className="settings-sub">
                     Used when pressing <code>⌘K</code> or turning a margin note
@@ -852,11 +847,10 @@ export function SettingsPage({
               <div className="settings-card">
                 <label className="settings-field">
                   <span className="settings-label">
-                    Strict Protocol &amp; Anti-Slop Rules
+                    Editing rules
                   </span>
                   <span className="settings-sub">
-                    Appended to every turn to enforce surgical anchors, voice
-                    preservation, and MDX/LaTeX safety.
+                    Keep edits focused, preserve your voice and protect code and maths.
                   </span>
                   <textarea
                     className="settings-textarea"
@@ -906,11 +900,7 @@ export function SettingsPage({
           <div className="settings-scroll-pane">
             <div className="settings-section-header">
               <div>
-                <h1 className="settings-h1">Models &amp; CLI Backends</h1>
-                <p className="settings-lead">
-                  Writer invokes your locally signed-in CLIs or Anthropic’s
-                  Messages API through the same Rust guardrail pipeline.
-                </p>
+                <h1 className="settings-h1">Models &amp; connections</h1>
               </div>
             </div>
 
@@ -1040,9 +1030,7 @@ export function SettingsPage({
                   <div>
                     <div className="settings-label">API Keys</div>
                     <div className="settings-sub">
-                      Stored locally outside your git repository (
-                      <code>0600</code> permissions) — never committed. Also
-                      reads local <code>.env</code> and environment variables.
+                      Keys entered here stay on this Mac, outside your project. Writer also reads <code>.env</code> files and environment variables.
                     </div>
                   </div>
                   {keyFeedback && (
@@ -1150,10 +1138,7 @@ export function SettingsPage({
           <div className="settings-scroll-pane">
             <div className="settings-section-header">
               <div>
-                <h1 className="settings-h1">Editor &amp; Appearance</h1>
-                <p className="settings-lead">
-                  Visual preferences and keyboard shortcuts.
-                </p>
+                <h1 className="settings-h1">Editor &amp; appearance</h1>
               </div>
             </div>
 
@@ -1165,24 +1150,21 @@ export function SettingsPage({
                   <div>
                     <div className="settings-label">Paper theme</div>
                     <div className="settings-sub">
-                      Warm editorial light paper or dark studio mode.
+                      System follows your Mac’s appearance.
                     </div>
                   </div>
-                  <div className="settings-segmented">
-                    <button
-                      type="button"
-                      className={`small-btn ${theme === "light" ? "is-on" : ""}`}
-                      onClick={() => onThemeChange("light")}
-                    >
-                      Warm Paper
-                    </button>
-                    <button
-                      type="button"
-                      className={`small-btn ${theme === "dark" ? "is-on" : ""}`}
-                      onClick={() => onThemeChange("dark")}
-                    >
-                      Dark
-                    </button>
+                  <div className="settings-segmented" role="group" aria-label="Paper theme">
+                    {(["system", "light", "dark"] as const).map((option) => (
+                      <button
+                        key={option}
+                        type="button"
+                        className={`small-btn ${theme === option ? "is-on" : ""}`}
+                        aria-pressed={theme === option}
+                        onClick={() => onThemeChange(option)}
+                      >
+                        {{ system: "System", light: "Warm Paper", dark: "Dark" }[option]}
+                      </button>
+                    ))}
                   </div>
                 </div>
               </div>
@@ -1192,7 +1174,7 @@ export function SettingsPage({
                   <div>
                     <div className="settings-label">Text column width</div>
                     <div className="settings-sub">
-                      Adjust prose line measure ({editorWidthCh === 0 ? "Full width" : `${editorWidthCh}ch`}). Also available from the topbar.
+                      {editorWidthCh === 0 ? "Full width" : `${editorWidthCh}ch`} · View → Text Width
                     </div>
                   </div>
                   <div className="settings-segmented">
@@ -1235,11 +1217,10 @@ export function SettingsPage({
                   />
                   <div>
                     <div className="settings-toggle-title">
-                      Render live MDX React components inline
+                      Show live MDX components
                     </div>
                     <div className="settings-toggle-sub">
-                      Mounts interactive visualisations directly inside Live
-                      Preview instead of compact component pills.
+                      When off, the preview shows each component’s name.
                     </div>
                   </div>
                 </label>
@@ -1274,9 +1255,11 @@ export function SettingsPage({
                   <div><code>⌘F</code> / <code>⌥⌘F</code> Find / Replace</div>
                   <div><code>⌘S</code> Save document</div>
                   <div><code>⌘O</code> Open writing folder</div>
+                  <div><code>⌃R</code> Switch project</div>
                   <div><code>⌘N</code> New file</div>
                   <div><code>⌘B</code> / <code>⌘\</code> Toggle left sidebar</div>
-                  <div><code>⌘L</code> / <code>⌥⌘B</code> Toggle AI editor panel</div>
+                  <div><code>⌘L</code> / <code>⌥⌘B</code> Toggle assistant</div>
+                  <div><code>⇧⌘F</code> Distraction-free mode (Esc to exit)</div>
                   <div><code>⌘W</code> Close active tab</div>
                   <div><code>⇧⌘[</code> / <code>⇧⌘]</code> Previous / next tab</div>
                   <div><code>⌘1</code>–<code>⌘9</code> Jump to tab</div>

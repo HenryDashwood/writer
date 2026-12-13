@@ -15,6 +15,7 @@ import {
 import {
   Decoration,
   type DecorationSet,
+  drawSelection,
   EditorView,
   keymap,
   placeholder,
@@ -336,6 +337,8 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
             extensionsForFile(docPath, forceSourceRef.current),
           ),
           EditorView.lineWrapping,
+          // Measure the text itself instead of using WebKit's full line-height selection.
+          drawSelection({ drawRangeCursor: false }),
           cmdKRangeField,
           searchExtension((findSnap) => onFindStateRef.current?.(findSnap)),
           diffOverlayExtension((diffState) => onDiffRef.current(diffState)),
@@ -552,7 +555,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
             ? tabCacheRef.current.get(resolvedNextPath)
             : undefined;
 
-        if (cached) {
+        if (cached && cached.state.doc.toString() === content) {
           view.setState(cached.state);
           view.dispatch({
             effects: [

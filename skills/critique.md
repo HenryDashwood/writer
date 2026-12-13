@@ -1,6 +1,6 @@
 ---
 name: Critique
-description: Margin feedback and questions only — zero text edits
+description: Leave comments without editing
 order: 4
 allow_edits: false
 default_prompt: Critique this draft with margin notes only (no text edits).

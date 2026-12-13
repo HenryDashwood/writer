@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { EditorSelection, EditorState, RangeSet } from "@codemirror/state";
 import { extensionsForFile } from "../src/editor/codeMode";
-import { diffOverlayField, setCommentsEffect } from "../src/editor/diffExtension";
+import {
+  diffOverlayField,
+  focusHunkEffect,
+  removeHunkEffect,
+  setCommentsEffect,
+  setHunksEffect,
+} from "../src/editor/diffExtension";
 import { livePreviewPlugin } from "../src/editor/livePreview";
 import { wordCountField } from "../src/editor/wordCount";
 
@@ -120,4 +126,29 @@ test("multi-range changes, new Markdown and edits within revealed blocks rebuild
   }
   const math = EditorState.create({ doc: "$$\n\nText\n\n$$", selection: { anchor: 5 }, extensions });
   expectFreshPreview(math.update({ changes: { from: 5, insert: "a" } }).state);
+});
+
+test("review advances after accepting and rejecting edits midway through a draft", () => {
+  const hunks = Array.from({ length: 36 }, (_, i) => ({
+    id: String(i), kind: "typo" as const, original: "a", replacement: "ab",
+    byte_start: i * 2, byte_end: i * 2 + 1,
+    utf16_start: i * 2, utf16_end: i * 2 + 1,
+    rationale: "", tokens: [],
+  }));
+  let state = EditorState.create({ doc: "a ".repeat(36), extensions: [diffOverlayField] });
+  state = state.update({
+    effects: [setHunksEffect.of(hunks), focusHunkEffect.of("25")],
+  }).state;
+  state = state.update({
+    changes: { from: 50, to: 51, insert: "ab" },
+    effects: removeHunkEffect.of("25"),
+  }).state;
+  expect(state.field(diffOverlayField).focusedId).toBe("26");
+  expect(state.field(diffOverlayField).hunks[25].from).toBe(53);
+  state = state.update({ effects: removeHunkEffect.of("26") }).state;
+  expect(state.field(diffOverlayField).focusedId).toBe("27");
+  state = state.update({
+    effects: [focusHunkEffect.of("35"), removeHunkEffect.of("35")],
+  }).state;
+  expect(state.field(diffOverlayField).focusedId).toBe("0");
 });

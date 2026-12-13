@@ -1,3 +1,5 @@
+export type ThemePreference = "system" | "light" | "dark";
+
 export interface FileNode {
   name: string;
   path: string;

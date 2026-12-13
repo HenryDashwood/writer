@@ -3,7 +3,6 @@ import {
   ArrowUp,
   Brain,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -19,7 +18,6 @@ import {
   Search,
   Settings2,
   ShieldAlert,
-  Sparkles,
   Terminal,
   Trash2,
   Wand2,
@@ -27,6 +25,7 @@ import {
 } from "lucide-react";
 import type { ActiveComment, ActiveHunk } from "../editor/diffExtension";
 import type { SelectionSnapshot } from "../editor/EditorCanvas";
+import { activeTutor } from "../tutor";
 import { ChatMarkdown } from "./ChatMarkdown";
 import type {
   ChatMode,
@@ -74,8 +73,6 @@ interface ReviewDrawerProps {
   onToggleHideMessage: (messageId: string) => void;
   onEditMessage: (messageId: string, nextContent: string) => void;
   onFocusHunk: (id: string) => void;
-  onAcceptHunk: (id: string) => void;
-  onRejectHunk: (id: string) => void;
   onAcceptKind: (kind: EditKind) => void;
   onAcceptAll: () => void;
   onRejectAll: () => void;
@@ -119,26 +116,26 @@ const CHAT_MODE_OPTIONS: Array<{ id: ChatMode; label: string; desc: string }> = 
   {
     id: "craft",
     label: "Craft",
-    desc: "Socratic coaching — zero automatic rewrites",
+    desc: "Questions and comments only",
   },
   {
     id: "standard",
     label: "Standard",
-    desc: "Balanced chat & surgical edits when asked",
+    desc: "Discuss your draft and suggest edits on request",
   },
   {
     id: "concise",
     label: "Concise",
-    desc: "Ultra-terse, zero-preamble responses",
+    desc: "Give short, direct answers",
   },
 ];
 
-const EFFORT_LABELS: Record<EffortLevel, { label: string; short: string }> = {
-  low: { label: "Low", short: "Low" },
-  medium: { label: "Medium", short: "Med" },
-  high: { label: "High", short: "High" },
-  xhigh: { label: "Extra High", short: "XHigh" },
-  max: { label: "Max", short: "Max" },
+const EFFORT_LABELS: Record<EffortLevel, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
 };
 
 export function defaultModelForProvider(provider: ProviderKind): string {
@@ -169,19 +166,19 @@ const KIND_LABELS: Record<EditKind, string> = {
 function formatRejection(edit: RejectedEdit): string {
   switch (edit.reason.code) {
     case "touches_protected_span":
-      return `Blocked edit on protected ${edit.reason.span_kind.replace("_", " ")}`;
+      return `Skipped a change to protected ${edit.reason.span_kind.replace("_", " ")}`;
     case "anchor_not_found":
-      return "Anchor text not found in document";
+      return "Couldn’t find the original text";
     case "ambiguous_anchor":
-      return "Anchor matched multiple locations";
+      return "This passage appears more than once";
     case "overlaps_existing_hunk":
       return "Overlapped an earlier edit";
     case "outside_allowed_range":
       return "Outside selected range";
     case "no_op":
-      return "No-op edit discarded";
+      return "Suggestion made no change";
     case "empty_anchor":
-      return "Empty anchor discarded";
+      return "No original text supplied";
   }
 }
 
@@ -233,8 +230,6 @@ export function ReviewDrawer({
   onToggleHideMessage,
   onEditMessage,
   onFocusHunk,
-  onAcceptHunk,
-  onRejectHunk,
   onAcceptKind,
   onAcceptAll,
   onRejectAll,
@@ -242,9 +237,9 @@ export function ReviewDrawer({
   onDismissComment,
   onTurnCommentIntoEdit,
 }: ReviewDrawerProps) {
-  const [showChangesTray, setShowChangesTray] = useState(true);
+  const [showChangesTray, setShowChangesTray] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"mode" | "model" | "effort" | null>(
+  const [openMenu, setOpenMenu] = useState<"mode" | "model" | null>(
     null,
   );
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
@@ -253,7 +248,9 @@ export function ReviewDrawer({
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [scopeToSelection, setScopeToSelection] = useState(true);
-  const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const focusedRowRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerRef = useRef<HTMLDivElement | null>(null);
 
@@ -334,24 +331,27 @@ export function ReviewDrawer({
       return;
     }
     const tick = () => {
-      setElapsedSecs(Math.max(0, (Date.now() - runStartedAt) / 1000));
+      setElapsedSecs(Math.max(0, Math.floor((Date.now() - runStartedAt) / 1000)));
     };
     tick();
-    const id = window.setInterval(tick, 200);
+    const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
   }, [running, runStartedAt]);
 
-  // Keep latest message visible as the conversation grows.
   useEffect(() => {
-    threadEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, running, liveActivity.length]);
+    followLatest.current = true;
+    setShowChangesTray(false);
+  }, [activeThreadId]);
 
-  // Auto-open the pending changes tray when new edits arrive.
   useEffect(() => {
-    if (hunks.length > 0) {
-      setShowChangesTray(true);
-    }
-  }, [hunks.length]);
+    const scroll = chatScrollRef.current;
+    if (scroll && followLatest.current) scroll.scrollTop = scroll.scrollHeight;
+  }, [activeThreadId, messages.length, running, liveActivity.length]);
+
+  useEffect(() => {
+    if (!hunks.length) setShowChangesTray(false);
+    focusedRowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [focusedId, showChangesTray, hunks.length]);
 
   const grouped = new Map<EditKind, ActiveHunk[]>();
   for (const hunk of hunks) {
@@ -359,6 +359,8 @@ export function ReviewDrawer({
     list.push(hunk);
     grouped.set(hunk.kind, list);
   }
+
+  const currentStep = liveActivity.at(-1);
 
   const resetComposer = () => {
     setDraft("");
@@ -381,6 +383,8 @@ export function ReviewDrawer({
     textareaRef.current?.focus();
   };
 
+  const tutor = activeTutor(messages, skills);
+
   const handleSubmit = () => {
     const trimmed = draft.trim();
     if (!trimmed || running) return;
@@ -397,7 +401,7 @@ export function ReviewDrawer({
     }
 
     resetComposer();
-    onSendMessage(trimmed, Boolean(activeSelection && scopeToSelection), null);
+    onSendMessage(trimmed, Boolean(activeSelection && scopeToSelection), tutor);
   };
 
   const selectionWordCount = activeSelection
@@ -408,7 +412,7 @@ export function ReviewDrawer({
     <aside className="review-drawer">
       <div className="drawer-header">
         <div className="drawer-header-left">
-          <span className="drawer-title">Editor</span>
+          <span className="drawer-title">Assistant</span>
           {writerGuidePath && (
             <span className="composer-guide-dot" title={writerGuidePath}>
               WRITER.md
@@ -416,9 +420,6 @@ export function ReviewDrawer({
           )}
         </div>
         <div className="drawer-header-right">
-          {hunks.length > 0 && (
-            <span className="count-pill">{hunks.length} edits</span>
-          )}
           <button
             type="button"
             className={`icon-btn icon-btn-sm history-trigger-btn ${showHistory ? "is-on" : ""}`}
@@ -452,7 +453,7 @@ export function ReviewDrawer({
             type="button"
             className="icon-btn icon-btn-sm"
             onClick={onOpenSettings}
-            title="Settings — Skills, Prompts & Models (⌘,)"
+            title="Assistant settings (⌘,)"
           >
             <Settings2 size={14} />
           </button>
@@ -521,44 +522,28 @@ export function ReviewDrawer({
       )}
 
       {/* Main scrollable conversation thread + critique notes */}
-      <div className="chat-scroll">
-        {messages.length === 0 && comments.length === 0 && hunks.length === 0 ? (
-          <div className="chat-empty">
-            <p className="chat-empty-title">
-              <Sparkles size={14} /> Talk through your draft or run a{" "}
-              <code>/skill</code>.
-            </p>
-            <p className="chat-empty-sub">
-              Questions and critique won’t touch your text. Type{" "}
-              <code>/</code> below for skills (or click one to run) and review
-              proposed changes inline.
-            </p>
-            {skills.length > 0 && (
-              <div className="empty-skill-hints">
-                {skills.map((skill) => (
-                  <button
-                    key={skill.slug}
-                    type="button"
-                    className="empty-skill-pill"
-                    disabled={running}
-                    title={skill.description}
-                    onClick={() => runSkill(skill)}
-                  >
-                    /{skill.slug}
-                  </button>
-                ))}
-              </div>
-            )}
-            {writerGuidePath && (
-              <p className="guide-pill" title={writerGuidePath}>
-                Voice guide active: <code>WRITER.md</code>
-              </p>
-            )}
-            <p className="shortcuts-note">
-              Shortcuts: <code>/</code> skills · <code>⌘K</code> selection edit ·{" "}
-              <code>⌘]</code> / <code>⌘[</code> step · <code>⌘↵</code> accept ·{" "}
-              <code>⌘⌫</code> reject
-            </p>
+      <div
+        className="chat-scroll"
+        ref={chatScrollRef}
+        onScroll={({ currentTarget }) => {
+          const { scrollHeight, scrollTop, clientHeight } = currentTarget;
+          followLatest.current = scrollHeight - scrollTop - clientHeight < 32;
+        }}
+      >
+        {messages.length === 0 && comments.length === 0 && hunks.length === 0 && !running && !rejected.length ? (
+          <div className="skill-list">
+            {skills.map((skill) => (
+              <button
+                key={skill.slug}
+                type="button"
+                className="skill-row"
+                disabled={running}
+                onClick={() => runSkill(skill)}
+              >
+                <span>/{skill.slug}</span>
+                <span>{skill.description}</span>
+              </button>
+            ))}
           </div>
         ) : (
           <div className="chat-thread">
@@ -874,7 +859,7 @@ export function ReviewDrawer({
             {rejected.length > 0 && (
               <div className="rejected-box">
                 <div className="rejected-title">
-                  <ShieldAlert size={13} /> Filtered by Rust guardrails (
+                  <ShieldAlert size={13} /> Suggestions skipped (
                   {rejected.length})
                 </div>
                 <ul>
@@ -886,23 +871,19 @@ export function ReviewDrawer({
             )}
 
             {running && (
-              <div className="activity-feed" role="status" aria-live="polite">
-                <div className="chat-thinking">
+              <details className="activity-feed" key={runStartedAt}>
+                <summary className="chat-thinking">
+                  <ChevronRight size={12} />
                   <Loader2 size={13} className="spin" />
-                  <span className="chat-thinking-label">
-                    {liveActivity.length > 0
-                      ? liveActivity[liveActivity.length - 1].status ===
-                        "running"
-                        ? liveActivity[liveActivity.length - 1].label
-                        : "Thinking…"
-                      : "Thinking…"}
+                  <span className="chat-thinking-label" role="status">
+                    {currentStep?.status === "running" ? currentStep.label : "Thinking…"}
                   </span>
-                  {elapsedSecs >= 0.5 && (
+                  {elapsedSecs > 0 && (
                     <span className="chat-thinking-timer">
-                      {elapsedSecs.toFixed(1)}s
+                      {elapsedSecs}s
                     </span>
                   )}
-                </div>
+                </summary>
 
                 {liveActivity.length > 0 && (
                   <div className="activity-list">
@@ -971,23 +952,22 @@ export function ReviewDrawer({
                     })}
                   </div>
                 )}
-              </div>
+              </details>
             )}
 
             {error && <p className="drawer-error">{error}</p>}
 
-            <div ref={threadEndRef} />
           </div>
         )}
       </div>
 
-      {/* Collapsible Pending Inline Edits Tray pinned cleanly above the composer */}
       {hunks.length > 0 && (
         <div className="pending-tray">
           <div className="pending-tray-header">
             <button
               type="button"
               className="pending-tray-toggle"
+              aria-expanded={showChangesTray}
               onClick={() => setShowChangesTray((v) => !v)}
             >
               {showChangesTray ? (
@@ -996,7 +976,7 @@ export function ReviewDrawer({
                 <ChevronUp size={13} />
               )}
               <span>
-                {hunks.length} pending {hunks.length === 1 ? "edit" : "edits"}
+                {hunks.length} <span className="pending-label">pending </span>{hunks.length === 1 ? "edit" : "edits"}
               </span>
             </button>
             <div className="pending-tray-bulk">
@@ -1006,7 +986,7 @@ export function ReviewDrawer({
                   className="small-btn small-btn-accept"
                   onClick={onAcceptAll}
                 >
-                  <CheckCheck size={12} /> All
+                  Accept all
                 </button>
               )}
               <button
@@ -1014,7 +994,7 @@ export function ReviewDrawer({
                 className="small-btn small-btn-reject"
                 onClick={onRejectAll}
               >
-                <X size={12} /> Clear
+                Reject all
               </button>
             </div>
           </div>
@@ -1027,7 +1007,7 @@ export function ReviewDrawer({
                     <span className={`cm-hunk-badge cm-hunk-badge-${kind}`}>
                       {KIND_LABELS[kind]} ({items.length})
                     </span>
-                    {items.length > 1 && (
+                    {items.length > 1 && (grouped.size > 1 || chatMode === "craft") && (
                       <button
                         type="button"
                         className="link-btn"
@@ -1038,56 +1018,19 @@ export function ReviewDrawer({
                     )}
                   </div>
 
-                  {items.map((hunk) => {
-                    const isFocused = hunk.id === focusedId;
-                    return (
-                      <div
-                        key={hunk.id}
-                        className={`hunk-card ${isFocused ? "is-focused" : ""}`}
-                        onClick={() => onFocusHunk(hunk.id)}
-                      >
-                        <p className="hunk-card-diff">
-                          {hunk.tokens.map((tok, i) => (
-                            <span
-                              key={i}
-                              className={
-                                tok.op === "delete"
-                                  ? "card-del"
-                                  : tok.op === "insert"
-                                    ? "card-ins"
-                                    : "card-eq"
-                              }
-                            >
-                              {tok.text}
-                            </span>
-                          ))}
-                        </p>
-                        <p className="hunk-card-rationale">{hunk.rationale}</p>
-                        <div className="hunk-card-actions">
-                          <button
-                            type="button"
-                            className="small-btn small-btn-accept"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onAcceptHunk(hunk.id);
-                            }}
-                          >
-                            <Check size={12} /> Accept
-                          </button>
-                          <button
-                            type="button"
-                            className="small-btn small-btn-reject"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRejectHunk(hunk.id);
-                            }}
-                          >
-                            <X size={12} /> Reject
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {items.map((hunk) => (
+                    <button
+                      type="button"
+                      key={hunk.id}
+                      ref={hunk.id === focusedId ? focusedRowRef : undefined}
+                      className="edit-summary"
+                      aria-current={hunk.id === focusedId}
+                      title={hunk.rationale}
+                      onClick={() => onFocusHunk(hunk.id)}
+                    >
+                      {hunk.original.trim() || hunk.replacement.trim() || hunk.rationale}
+                    </button>
+                  ))}
                 </div>
               ))}
             </div>
@@ -1122,7 +1065,15 @@ export function ReviewDrawer({
         )}
 
         {openMenu === "model" && (
-          <div className="composer-popover composer-popover-scroll" role="menu" aria-label="Model">
+          <div className="composer-popover composer-popover-scroll" role="menu" aria-label="Model and thinking effort">
+            <label className="effort-picker">
+              Thinking effort
+              <select value={effort} onChange={(e) => onEffortChange(e.target.value as EffortLevel)}>
+                {effortOptions.map((level) => (
+                  <option key={level} value={level}>{EFFORT_LABELS[level]}</option>
+                ))}
+              </select>
+            </label>
             <div className="composer-popover-group">
               {provider === "anthropic_api"
                 ? "Anthropic API"
@@ -1216,32 +1167,6 @@ export function ReviewDrawer({
           </div>
         )}
 
-        {openMenu === "effort" && (
-          <div className="composer-popover composer-popover-compact" role="menu" aria-label="Thinking effort">
-            <div className="composer-popover-group">Thinking effort</div>
-            {effortOptions.map((lvl) => (
-              <button
-                key={lvl}
-                type="button"
-                role="menuitemradio"
-                aria-checked={effort === lvl}
-                className={`composer-popover-item ${effort === lvl ? "is-selected" : ""}`}
-                onClick={() => {
-                  onEffortChange(lvl);
-                  setOpenMenu(null);
-                }}
-              >
-                <div className="composer-popover-row">
-                  <span className="composer-popover-label">
-                    {EFFORT_LABELS[lvl].label}
-                  </span>
-                  {effort === lvl && <Check size={12} />}
-                </div>
-              </button>
-            ))}
-          </div>
-        )}
-
         {showSlashMenu && (
           <div className="slash-menu" role="listbox" aria-label="Skills">
             {matchedSkills.length > 0 ? (
@@ -1293,11 +1218,27 @@ export function ReviewDrawer({
           </div>
         )}
 
+        {tutor && (
+          <div className="composer-selection-pill">
+            <span>Socratic Tutor · Reply or type “show progress”</span>
+            <button
+              type="button"
+              className="composer-selection-clear"
+              onClick={onNewThread}
+              disabled={running}
+              title="Leave tutoring and start a new chat"
+              aria-label="Leave tutoring and start a new chat"
+            >
+              <X size={11} />
+            </button>
+          </div>
+        )}
+
         {activeSelection && scopeToSelection && (
           <div className="composer-selection-pill">
             <span>
-              Scoped to selection ({selectionWordCount}{" "}
-              {selectionWordCount === 1 ? "word" : "words"})
+              Selection · {selectionWordCount}{" "}
+              {selectionWordCount === 1 ? "word" : "words"}
             </span>
             <button
               type="button"
@@ -1390,22 +1331,9 @@ export function ReviewDrawer({
                 onClick={() =>
                   setOpenMenu((m) => (m === "model" ? null : "model"))
                 }
-                title={`Model: ${activeModelOption?.label ?? model}`}
+                title={`${activeModelOption?.label ?? model} · ${EFFORT_LABELS[effort]} effort`}
               >
                 <span>{activeModelShort}</span>
-                <ChevronDown size={11} className="composer-pill-chevron" />
-              </button>
-
-              <button
-                type="button"
-                className={`composer-pill ${openMenu === "effort" ? "is-open" : ""}`}
-                disabled={running}
-                onClick={() =>
-                  setOpenMenu((m) => (m === "effort" ? null : "effort"))
-                }
-                title={`Thinking effort: ${EFFORT_LABELS[effort].label}`}
-              >
-                <span>{EFFORT_LABELS[effort].short}</span>
                 <ChevronDown size={11} className="composer-pill-chevron" />
               </button>
             </div>
