@@ -1,3 +1,4 @@
+import { planChatEdit } from "../chatEdit";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
@@ -341,6 +342,7 @@ export function ReviewDrawer({
   useEffect(() => {
     followLatest.current = true;
     setShowChangesTray(false);
+    setEditingMsgId(null);
   }, [activeThreadId]);
 
   useEffect(() => {
@@ -361,6 +363,17 @@ export function ReviewDrawer({
   }
 
   const currentStep = liveActivity.at(-1);
+
+  const edit = editingMsgId ? planChatEdit(messages, editingMsgId, skills) : null;
+  const scopedEdit = edit?.action === "resend" && edit.message.selectionPreview;
+  const canSubmitEdit = edit && edit.action !== "unavailable" && !running &&
+    editingMsgText.trim() && (!scopedEdit || activeSelection);
+  const submitEdit = () => {
+    if (!editingMsgId || !canSubmitEdit) return;
+    if (edit.action === "resend") followLatest.current = true;
+    onEditMessage(editingMsgId, editingMsgText.trim());
+    setEditingMsgId(null);
+  };
 
   const resetComposer = () => {
     setDraft("");
@@ -597,6 +610,7 @@ export function ReviewDrawer({
                           setEditingMsgId(msg.id);
                           setEditingMsgText(msg.content);
                         }}
+                        disabled={running}
                         title="Edit message"
                       >
                         <Pencil size={11} />
@@ -615,15 +629,20 @@ export function ReviewDrawer({
                         onKeyDown={(e) => {
                           if (e.key === "Escape") {
                             setEditingMsgId(null);
-                          } else if (e.key === "Enter" && e.metaKey) {
+                          } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                             e.preventDefault();
-                            if (editingMsgText.trim()) {
-                              onEditMessage(msg.id, editingMsgText.trim());
-                            }
-                            setEditingMsgId(null);
+                            submitEdit();
                           }
                         }}
                       />
+                      {edit?.action === "unavailable" && (
+                        <small>Reload /{msg.skillSlug} to resend this message.</small>
+                      )}
+                      {scopedEdit && (
+                        <small>{activeSelection
+                          ? "Resending will use the current selection."
+                          : "Select text in the document to resend."}</small>
+                      )}
                       <div className="chat-inline-edit-actions">
                         <button
                           type="button"
@@ -635,14 +654,12 @@ export function ReviewDrawer({
                         <button
                           type="button"
                           className="small-btn small-btn-accept"
-                          onClick={() => {
-                            if (editingMsgText.trim()) {
-                              onEditMessage(msg.id, editingMsgText.trim());
-                            }
-                            setEditingMsgId(null);
-                          }}
+                          disabled={!canSubmitEdit}
+                          onClick={submitEdit}
                         >
-                          <Check size={11} /> Save (⌘↵)
+                          <Check size={11} /> {edit?.action === "resend"
+                            ? edit.fork ? "Send in new thread" : "Save & resend"
+                            : "Save"} (⌘↵)
                         </button>
                       </div>
                     </div>

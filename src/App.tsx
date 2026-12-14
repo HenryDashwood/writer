@@ -1,3 +1,4 @@
+import { planChatEdit } from "./chatEdit";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
 import { projectTabs, recentProjectLimit } from "./projects";
 import type { Text } from "@codemirror/state";
@@ -1836,6 +1837,7 @@ export default function App() {
   const sendChatTurn = useCallback(
     async (opts: {
       userText: string;
+      edit?: Extract<ReturnType<typeof planChatEdit>, { action: "resend" }>;
       passMode?: EditMode | null;
       skill?: Skill | null;
       selection?: SelectionSnapshot | null;
@@ -1858,9 +1860,11 @@ export default function App() {
       const existingThreads = docThreadsRef.current;
       const currentId = activeThreadIdRef.current;
       const existingThread =
-        currentId ? existingThreads.find((t) => t.id === currentId) : undefined;
+        currentId && !opts.edit?.fork
+          ? existingThreads.find((t) => t.id === currentId)
+          : undefined;
       const threadId = existingThread?.id ?? `t-${now}`;
-      const prevItems = existingThread?.messages ?? [];
+      const prevItems = opts.edit?.history ?? existingThread?.messages ?? [];
 
       const selectionPreview = opts.selection
         ? opts.selection.text.length > 72
@@ -1869,7 +1873,8 @@ export default function App() {
         : null;
 
       const userItem: ChatThreadItem = {
-        id: `u-${now}`,
+        id: opts.edit?.message.id ?? `u-${now}`,
+        pinned: opts.edit?.message.pinned,
         role: "user",
         content: opts.userText,
         mode: opts.passMode ?? null,
@@ -1881,6 +1886,9 @@ export default function App() {
       const updatedThread: ChatThread = existingThread
         ? {
             ...existingThread,
+            title: prevItems.length
+              ? existingThread.title
+              : buildThreadTitle(opts.userText, opts.skill?.slug),
             updatedAtMs: now,
             messages: nextItems,
           }
@@ -1896,6 +1904,10 @@ export default function App() {
         updatedThread,
         ...existingThreads.filter((t) => t.id !== threadId),
       ];
+      if (opts.edit) {
+        editorRef.current?.setPassResults([], []);
+        setRejectedEdits([]);
+      }
       setDocThreads(threadsAfterUser);
       setActiveThreadId(threadId);
       persistWorkspaceThreads(scopeKey, threadId, threadsAfterUser);
@@ -2128,11 +2140,25 @@ export default function App() {
 
   const handleEditMessage = useCallback(
     (messageId: string, nextContent: string) => {
-      mutateActiveThreadMessages((m) =>
-        m.id === messageId ? { ...m, content: nextContent } : m,
-      );
+      if (runningPass || !nextContent.trim()) return;
+      const edit = planChatEdit(activeMessages, messageId, skillsCatalog?.skills ?? []);
+      if (!edit || edit.action === "unavailable") return;
+      if (edit.action === "save") {
+        mutateActiveThreadMessages((m) =>
+          m.id === messageId ? { ...m, content: nextContent } : m,
+        );
+        return;
+      }
+      if (edit.message.selectionPreview && !activeSelection) return;
+      void sendChatTurn({
+        edit,
+        userText: nextContent.trim(),
+        passMode: edit.message.mode,
+        skill: edit.skill,
+        selection: edit.message.selectionPreview ? activeSelection : null,
+      });
     },
-    [mutateActiveThreadMessages],
+    [activeMessages, activeSelection, mutateActiveThreadMessages, runningPass, sendChatTurn, skillsCatalog],
   );
 
   const closeCmdK = useCallback((refocusEditor = false) => {

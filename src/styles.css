@@ -302,12 +302,17 @@ button {
   user-select: none;
 }
 
+.sidebar-header,
+.tabbar,
+.drawer-header {
+  height: 34px;
+  flex-shrink: 0;
+}
+
 .sidebar-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-shrink: 0;
-  height: 34px;
   padding: 0 4px;
 }
 
@@ -420,8 +425,6 @@ button {
 
 /* Center Editor Canvas */
 .tabbar {
-  height: 34px;
-  flex-shrink: 0;
   display: flex;
   align-items: stretch;
   background: var(--sidebar-bg);
@@ -1167,7 +1170,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px 8px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--border);
 }
 
