@@ -625,7 +625,8 @@ button {
 }
 
 .editor-host .cm-line {
-  padding: 0 12px;
+  --line-inset: 12px;
+  padding: 0 var(--line-inset);
 }
 
 .editor-host .cm-focused {
@@ -751,6 +752,7 @@ button {
 }
 
 .cm-md-quote {
+  margin-left: var(--line-inset);
   border-left: 3px solid var(--border);
   padding-left: 16px !important;
   color: var(--muted);
@@ -4209,4 +4211,81 @@ button {
 
 .project-switcher [role="alert"] {
   color: var(--del-ink);
+}
+
+.cm-md-underline { text-decoration: underline; text-underline-offset: 0.14em; }
+.cm-md-highlight { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+.cm-md-sup, .cm-md-sub { font-size: 0.75em; line-height: 0; }
+.cm-md-sup { vertical-align: super; }
+.cm-md-sub { vertical-align: sub; }
+
+.format-bar, .format-options {
+  position: fixed;
+  z-index: 90;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--sidebar-bg);
+  color: var(--ink);
+  box-shadow: 0 3px 14px #0002, 0 1px 3px #0001;
+  font: 13px var(--font-sans);
+}
+
+.format-bar, .format-bar form, .format-bar button {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.format-bar button {
+  position: relative;
+  height: 29px;
+  min-width: 29px;
+  justify-content: center;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.format-bar button:hover { background: var(--surface-hover); }
+.format-bar button:is([aria-pressed="true"], [aria-expanded="true"]) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.format-bar button:focus-visible { outline: 2px solid var(--accent); }
+.format-bar button:disabled { opacity: 0.4; }
+.format-bar .format-type { gap: 6px; }
+.format-bar > button:nth-child(2), .format-bar > button:nth-child(6) { margin-left: 9px; }
+.format-bar > button:nth-child(2)::before, .format-bar > button:nth-child(6)::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  height: 17px;
+  border-left: 1px solid var(--border);
+}
+
+.format-options {
+  position: absolute;
+  left: -1px;
+  width: 195px;
+  overflow-y: auto;
+}
+.format-options.more { left: auto; right: -1px; }
+.format-options button { justify-content: space-between; width: 100%; padding: 0 9px; }
+.format-options kbd { color: var(--muted); font: 12px var(--font-sans); }
+.format-bar form { padding-left: 7px; }
+.format-bar input {
+  width: min(45vw, 235px);
+  font: inherit;
+  color: inherit;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 7px;
+  margin: 0 5px;
+  outline-color: var(--accent);
 }

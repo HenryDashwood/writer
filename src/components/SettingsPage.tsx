@@ -1,3 +1,4 @@
+import { commands as formatCommands } from "../editor/formatting";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -1257,7 +1258,10 @@ export function SettingsPage({
                   <div><code>⌘O</code> Open writing folder</div>
                   <div><code>⌃R</code> Switch project</div>
                   <div><code>⌘N</code> New file</div>
-                  <div><code>⌘B</code> / <code>⌘\</code> Toggle left sidebar</div>
+                  {formatCommands.filter(c => c.hint).map(c => (
+                    <div key={c.id}><code>{c.hint}</code> {c.label}</div>
+                  ))}
+                  <div><code>⌘\</code> Toggle left sidebar</div>
                   <div><code>⌘L</code> / <code>⌥⌘B</code> Toggle assistant</div>
                   <div><code>⇧⌘F</code> Distraction-free mode (Esc to exit)</div>
                   <div><code>⌘W</code> Close active tab</div>

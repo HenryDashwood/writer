@@ -1,3 +1,4 @@
+import { editorText, reconcileText } from "./diskChanges";
 import { planChatEdit } from "./chatEdit";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
 import { projectTabs, recentProjectLimit } from "./projects";
@@ -146,6 +147,7 @@ function WordCount({ ref }: { ref: React.Ref<(count: number) => void> }) {
 interface OpenTab {
   path: string;
   content: string;
+  diskContent: string;
   outline: HeadingItem[];
   metadata: PageMetadata | null;
   wordCount: number;
@@ -547,7 +549,7 @@ export default function App() {
   const savingRef = useRef<boolean>(false);
   const hydratedWorkspaceRef = useRef<string | null>(null);
   const lastExternalDiskContentRef = useRef<string | null>(null);
-  const dismissedExternalContentRef = useRef<string | null>(null);
+  const diskReadId = useRef(0);
 
   const isMdxFile = Boolean(activeFilePath?.toLowerCase().endsWith(".mdx"));
   const isProseFile = !getDocumentModeInfo(activeFilePath).isCode;
@@ -998,7 +1000,8 @@ export default function App() {
         snapshotActiveTab();
         const nextTab: OpenTab = {
           path: doc.path,
-          content: doc.content,
+          content: editorText(doc.content),
+          diskContent: editorText(doc.content),
           outline: doc.outline,
           metadata: doc.metadata,
           wordCount: doc.word_count,
@@ -1023,7 +1026,6 @@ export default function App() {
         setDirty(false);
         setExternalChange(null);
         lastExternalDiskContentRef.current = null;
-        dismissedExternalContentRef.current = null;
         setRejectedEdits([]);
         setPassError(null);
         setActiveSelection(null);
@@ -1047,7 +1049,6 @@ export default function App() {
     setDirty(false);
     setExternalChange(null);
     lastExternalDiskContentRef.current = null;
-    dismissedExternalContentRef.current = null;
     setRejectedEdits([]);
     setActiveSelection(null);
     editorRef.current?.setDocument("", null, { preserveIfCached: false });
@@ -1070,7 +1071,6 @@ export default function App() {
     setActiveSelection(null);
     setExternalChange(null);
     lastExternalDiskContentRef.current = null;
-    dismissedExternalContentRef.current = null;
     setDocThreads([]);
     setActiveThreadId(null);
     // Keep inactive tabs lazy. If a draft was moved, try the next saved tab.
@@ -1085,7 +1085,8 @@ export default function App() {
       hydratedWorkspaceRef.current = path;
       const activeTab: OpenTab = {
         path: doc.path,
-        content: doc.content,
+        content: editorText(doc.content),
+        diskContent: editorText(doc.content),
         outline: doc.outline,
         metadata: doc.metadata,
         wordCount: doc.word_count,
@@ -1101,6 +1102,7 @@ export default function App() {
             : {
                 path: p,
                 content: "",
+                diskContent: "",
                 outline: [],
                 metadata: null,
                 wordCount: 0,
@@ -1167,70 +1169,70 @@ export default function App() {
     const targetPath = activeFileRef.current;
     if (!targetPath || savingRef.current) return;
 
+    const tab = openTabsRef.current.find((t) => t.path === targetPath);
+    if (!tab?.loaded) return;
+    const readId = ++diskReadId.current;
+    const stale = () =>
+      readId !== diskReadId.current || activeFileRef.current !== targetPath || savingRef.current;
     try {
       const doc = await readDocument(targetPath, workspacePathRef.current);
-      if (activeFileRef.current !== targetPath || savingRef.current) return;
+      if (stale() || !editorRef.current) return;
 
-      const currentBuffer = editorRef.current?.getContent() ?? "";
-      if (doc.content === currentBuffer) {
-        // Disk bytes match our live buffer — ignore FSEvents/metadata noise.
-        lastExternalDiskContentRef.current = null;
-        dismissedExternalContentRef.current = null;
-        setExternalChange(null);
+      const disk = editorText(doc.content);
+      const buffer = editorRef.current.getContent();
+      const action = reconcileText(tab.diskContent, buffer, disk, diffHunkCountRef.current > 0);
+      if (action === "conflict") {
+        lastExternalDiskContentRef.current = disk;
+        setExternalChange("modified");
         return;
       }
 
-      if (!dirtyRef.current && diffHunkCountRef.current === 0) {
-        // Buffer is clean and has no active AI review hunks: silently auto-reload in place.
-        editorRef.current?.replaceContentSilently(doc.content);
-        setOutline(doc.outline);
-        setPageMetadata(doc.metadata);
-        setWordCount(doc.word_count);
-        setWriterGuide(doc.writer_guide);
-        setWriterGuidePath(doc.writer_guide_path);
-        setOpenTabs((prev) =>
-          prev.map((t) =>
-            t.path === targetPath
-              ? {
-                  ...t,
-                  content: doc.content,
-                  outline: doc.outline,
-                  metadata: doc.metadata,
-                  wordCount: doc.word_count,
-                  writerGuide: doc.writer_guide,
-                  writerGuidePath: doc.writer_guide_path,
-                  dirty: false,
-                  loaded: true,
-                }
-              : t,
-          ),
-        );
-        lastExternalDiskContentRef.current = null;
-        dismissedExternalContentRef.current = null;
-        setExternalChange(null);
-        flashStatus("Updated from disk", 2000);
+      lastExternalDiskContentRef.current = null;
+      setExternalChange(null);
+      dirtyRef.current = action === "local";
+      setDirty(dirtyRef.current);
+      if (action === "local" || (action === "synced" && disk === tab.diskContent)) return;
 
-        if (
-          mdxServerUrlRef.current &&
-          targetPath.toLowerCase().endsWith(".mdx")
-        ) {
-          void pushMdxBuffer(
-            mdxServerUrlRef.current,
-            targetPath,
-            doc.content,
-          ).then(() => {
-            setIslandRev((r) => r + 1);
-          });
-        }
-      } else {
-        // Genuine conflict with unsaved edits or active AI diff hunks.
-        lastExternalDiskContentRef.current = doc.content;
-        if (dismissedExternalContentRef.current !== doc.content) {
-          setExternalChange("modified");
-        }
+      if (action === "reload") editorRef.current.replaceContentSilently(disk);
+      setOutline(doc.outline);
+      setPageMetadata(doc.metadata);
+      setWordCount(doc.word_count);
+      setWriterGuide(doc.writer_guide);
+      setWriterGuidePath(doc.writer_guide_path);
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === targetPath
+            ? {
+                ...t,
+                content: disk,
+                diskContent: disk,
+                outline: doc.outline,
+                metadata: doc.metadata,
+                wordCount: doc.word_count,
+                writerGuide: doc.writer_guide,
+                writerGuidePath: doc.writer_guide_path,
+                dirty: false,
+                loaded: true,
+              }
+            : t,
+        ),
+      );
+      if (action === "reload") flashStatus("Updated from disk", 2000);
+
+      if (
+        mdxServerUrlRef.current &&
+        targetPath.toLowerCase().endsWith(".mdx")
+      ) {
+        void pushMdxBuffer(
+          mdxServerUrlRef.current,
+          targetPath,
+          doc.content,
+        ).then(() => {
+          setIslandRev((r) => r + 1);
+        });
       }
     } catch {
-      if (activeFileRef.current !== targetPath || savingRef.current) return;
+      if (stale()) return;
       setDirty(true);
       setExternalChange("deleted");
     }
@@ -1372,7 +1374,6 @@ export default function App() {
         setDirty(existing.dirty);
         setExternalChange(null);
         lastExternalDiskContentRef.current = null;
-        dismissedExternalContentRef.current = null;
         setRejectedEdits([]);
         setPassError(null);
         setActiveSelection(null);
@@ -1380,9 +1381,7 @@ export default function App() {
         editorRef.current?.setDocument(existing.content, existing.path, {
           preserveIfCached: true,
         });
-        if (!existing.dirty) {
-          window.setTimeout(() => void reconcileDiskChange(), 0);
-        }
+        window.setTimeout(() => void reconcileDiskChange(), 0);
         return;
       }
 
@@ -1391,7 +1390,8 @@ export default function App() {
         snapshotActiveTab();
         const loadedTab: OpenTab = {
           path: doc.path,
-          content: doc.content,
+          content: editorText(doc.content),
+          diskContent: editorText(doc.content),
           outline: doc.outline,
           metadata: doc.metadata,
           wordCount: doc.word_count,
@@ -1416,7 +1416,6 @@ export default function App() {
         setDirty(false);
         setExternalChange(null);
         lastExternalDiskContentRef.current = null;
-        dismissedExternalContentRef.current = null;
         setRejectedEdits([]);
         setPassError(null);
         setActiveSelection(null);
@@ -1743,32 +1742,40 @@ export default function App() {
 
   const handleSave = useCallback(async () => {
     if (!activeFilePath || !editorRef.current) return;
+    ++diskReadId.current;
     savingRef.current = true;
     try {
       const content = editorRef.current.getContent();
       const result = await saveDocument(activeFilePath, content);
-      setOutline(result.outline);
-      setPageMetadata(result.metadata);
-      setWordCount(result.word_count);
-      setDirty(false);
-      setExternalChange(null);
+      const active = activeFileRef.current === activeFilePath;
+      const draft = active
+        ? editorRef.current.getContent()
+        : openTabsRef.current.find((t) => t.path === activeFilePath)?.content ?? content;
+      if (active) {
+        setOutline(result.outline);
+        setPageMetadata(result.metadata);
+        if (draft === content) setWordCount(result.word_count);
+        dirtyRef.current = draft !== content;
+        setDirty(dirtyRef.current);
+        setExternalChange(null);
+        lastExternalDiskContentRef.current = null;
+      }
       setOpenTabs((prev) =>
         prev.map((t) =>
           t.path === activeFilePath
             ? {
                 ...t,
-                content,
+                content: draft,
+                diskContent: content,
                 outline: result.outline,
                 metadata: result.metadata,
-                wordCount: result.word_count,
-                dirty: false,
+                wordCount: draft === content ? result.word_count : t.wordCount,
+                dirty: draft !== content,
                 loaded: true,
               }
             : t,
         ),
       );
-      lastExternalDiskContentRef.current = null;
-      dismissedExternalContentRef.current = null;
       flashStatus("Saved", 1500);
       if (mdxServerUrlRef.current && activeFilePath.toLowerCase().endsWith(".mdx")) {
         void pushMdxBuffer(mdxServerUrlRef.current, activeFilePath, content).then(
@@ -1801,6 +1808,10 @@ export default function App() {
 
   const handleMenu = useEffectEvent((action: string) => {
     if (switcherOpen) return;
+    if (action.startsWith("writer-format-") && !settingsOpen) {
+      editorRef.current?.format(action.slice("writer-format-".length));
+      return;
+    }
     switch (action) {
       case "writer-switch-project": openSwitcher(); break;
       case "writer-focus": toggleFocusMode(); break;
@@ -2304,9 +2315,6 @@ export default function App() {
       } else if (e.key === "Escape" && settingsOpen) {
         e.preventDefault();
         setSettingsOpen(false);
-      } else if (e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        toggleSidebar();
       } else if (e.metaKey && e.altKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         toggleAssistant();
@@ -2355,7 +2363,7 @@ export default function App() {
       } else if (e.metaKey && e.key.toLowerCase() === "g" && findOpen) {
         e.preventDefault();
         editorRef.current?.stepFind(e.shiftKey ? -1 : 1);
-      } else if (e.metaKey && e.key.toLowerCase() === "k") {
+      } else if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         handleOpenCmdK();
       } else if (e.metaKey && e.key.toLowerCase() === "o") {
@@ -2439,7 +2447,7 @@ export default function App() {
             type="button"
             className={`icon-btn ${showLeft ? "is-on" : ""}`}
             onClick={toggleSidebar}
-            title="Toggle Sidebar (⌘B)"
+            title="Toggle Sidebar (⌘\)"
           >
             <PanelLeft size={16} />
           </button>
@@ -2520,9 +2528,15 @@ export default function App() {
             type="button"
             className="link-btn"
             onClick={() => {
-              dismissedExternalContentRef.current =
-                lastExternalDiskContentRef.current;
-              setDirty(true);
+              const disk = lastExternalDiskContentRef.current;
+              if (disk === null) return;
+              ++diskReadId.current;
+              setOpenTabs((tabs) => tabs.map((tab) =>
+                tab.path === activeFilePath ? { ...tab, diskContent: disk } : tab,
+              ));
+              lastExternalDiskContentRef.current = null;
+              dirtyRef.current = editorRef.current?.getContent() !== disk;
+              setDirty(dirtyRef.current);
               setExternalChange(null);
             }}
           >
@@ -2775,8 +2789,15 @@ export default function App() {
                 forceSourceMode={isProseFile && sourceMode}
                 mdxIslandConfig={mdxIslandConfig}
                 onChange={(doc, count) => {
-                  dirtyRef.current = true;
-                  setDirty(true);
+                  const baseline = openTabsRef.current.find(
+                    (tab) => tab.path === activeFileRef.current,
+                  )?.diskContent;
+                  dirtyRef.current = externalChange === "deleted" ||
+                    doc.length !== baseline?.length || doc.toString() !== baseline;
+                  setDirty(dirtyRef.current);
+                  if (externalChange === "modified" && !dirtyRef.current) {
+                    void reconcileDiskChange();
+                  }
                   setWordCount(count);
                   scheduleBufferSync(doc);
                 }}

@@ -569,6 +569,24 @@ pub fn run() {
                         )?,
                         1,
                     )?;
+                } else if submenu.text()? == "Edit" {
+                    let format = Submenu::new(app, "Format", true)?;
+                    let commands: Vec<[String; 3]> =
+                        serde_json::from_str(include_str!("../../src/editor/formats.json"))
+                            .expect("valid Writer format commands");
+                    for [id, label, shortcut] in commands {
+                        if id == "paragraph" || id == "clear" {
+                            format.append(&PredefinedMenuItem::separator(app)?)?;
+                        }
+                        format.append(&MenuItem::with_id(
+                            app,
+                            format!("writer-format-{id}"),
+                            label,
+                            true,
+                            (!shortcut.is_empty()).then_some(shortcut),
+                        )?)?;
+                    }
+                    menu.insert(&format, index + 1)?;
                 } else if submenu.text()? == "View" {
                     let width = Submenu::new(app, "Text Width", true)?;
                     for (id, label) in [

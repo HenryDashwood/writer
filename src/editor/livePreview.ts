@@ -1,3 +1,4 @@
+import { htmlSpans } from "./formatting";
 import { syntaxTree } from "@codemirror/language";
 import {
   type EditorState,
@@ -1187,6 +1188,8 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
     return true;
   }
 
+  // Ranges stay visually formatted while the toolbar is in use.
+  const revealSyntax = (from: number, to: number) => main.empty && selectionTouches(from, to);
   const doc = state.doc;
   const text = doc.toString();
   const islandCfg = state.facet(mdxIslandConfigFacet);
@@ -1211,7 +1214,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           const line = doc.line(ln);
           const isOpen = ln === startLine;
           const isClose = ln === endLine && endLine > startLine;
-          const active = selectionTouches(line.from, line.to);
+          const active = revealSyntax(line.from, line.to);
 
           let lineClass = "cm-md-codeblock";
           if (isOpen) {
@@ -1276,7 +1279,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           );
         }
 
-        if (!selectionTouches(line.from, line.to)) {
+        if (!revealSyntax(line.from, line.to)) {
           const match = /^(#{1,6}\s+)/.exec(line.text);
           if (match) {
             replacements.push({
@@ -1300,7 +1303,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
               Decoration.line({ class: "cm-md-quote" }).range(line.from),
             );
           }
-          if (!selectionTouches(line.from, line.to)) {
+          if (!revealSyntax(line.from, line.to)) {
             const m = /^(\s*>\s?)/.exec(line.text);
             if (m) {
               replacements.push({
@@ -1316,7 +1319,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
 
       if (name === "HorizontalRule") {
         const line = doc.lineAt(nFrom);
-        if (!selectionTouches(line.from, line.to)) {
+        if (!revealSyntax(line.from, line.to)) {
           replacements.push({
             from: line.from,
             to: line.to,
@@ -1330,7 +1333,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-strong" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(nFrom, nTo) && nTo - nFrom >= 4) {
+        if (!revealSyntax(nFrom, nTo) && nTo - nFrom >= 4) {
           replacements.push({ from: nFrom, to: nFrom + 2, deco: hiddenMark });
           replacements.push({ from: nTo - 2, to: nTo, deco: hiddenMark });
         }
@@ -1341,7 +1344,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-em" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(nFrom, nTo) && nTo - nFrom >= 2) {
+        if (!revealSyntax(nFrom, nTo) && nTo - nFrom >= 2) {
           replacements.push({ from: nFrom, to: nFrom + 1, deco: hiddenMark });
           replacements.push({ from: nTo - 1, to: nTo, deco: hiddenMark });
         }
@@ -1352,7 +1355,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-strike" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(nFrom, nTo) && nTo - nFrom >= 4) {
+        if (!revealSyntax(nFrom, nTo) && nTo - nFrom >= 4) {
           replacements.push({ from: nFrom, to: nFrom + 2, deco: hiddenMark });
           replacements.push({ from: nTo - 2, to: nTo, deco: hiddenMark });
         }
@@ -1364,7 +1367,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-code" }).range(nFrom, nTo),
         );
-        if (!selectionTouches(nFrom, nTo)) {
+        if (!revealSyntax(nFrom, nTo)) {
           const raw = text.slice(nFrom, nTo);
           const ticks = raw.match(/^`+/)?.[0].length ?? 0;
           if (ticks > 0 && nTo - nFrom > ticks * 2) {
@@ -1396,7 +1399,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
               attributes: href ? linkMarkAttributes(href) : undefined,
             }).range(nFrom + 1, nFrom + closeBracket),
           );
-          if (!selectionTouches(nFrom, nTo)) {
+          if (!revealSyntax(nFrom, nTo)) {
             replacements.push({ from: nFrom, to: nFrom + 1, deco: hiddenMark });
             replacements.push({
               from: nFrom + closeBracket,
@@ -1419,7 +1422,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
                 attributes: linkMarkAttributes(href),
               }).range(nFrom + 1, nTo - 1),
             );
-            if (!selectionTouches(nFrom, nTo)) {
+            if (!revealSyntax(nFrom, nTo)) {
               replacements.push({
                 from: nFrom,
                 to: nFrom + 1,
@@ -1799,7 +1802,8 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
 
     // Standalone single-line, multi-line, or paired JSX / HTML component blocks:
     // `<PhaseVisual />`, `<LocalImage\n ... />`, `<LocalImageSideBySide ... />`, `<details>...</details>`, `<div>...</div>`
-    const block = matchStandaloneComponentBlock(text, line.from, line.text);
+    const block = /^\s*<(u|mark|sup|sub)>/.test(line.text)
+      ? null : matchStandaloneComponentBlock(text, line.from, line.text);
     if (block) {
       const endLn = doc.lineAt(block.to).number;
       const canRenderIsland =
@@ -1854,7 +1858,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           }).range(line.from),
         );
       }
-      if (!selectionTouches(line.from, markerEnd)) {
+      if (!revealSyntax(line.from, markerEnd)) {
         replacements.push({
           from: line.from,
           to: markerEnd,
@@ -1880,7 +1884,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           }).range(line.from),
         );
       }
-      if (!selectionTouches(line.from, markerEnd)) {
+      if (!revealSyntax(line.from, markerEnd)) {
         replacements.push({
           from: line.from,
           to: markerEnd,
@@ -1910,7 +1914,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           }).range(line.from),
         );
       }
-      if (!selectionTouches(line.from, markerEnd)) {
+      if (!revealSyntax(line.from, markerEnd)) {
         if (indentEnd > line.from) {
           replacements.push({
             from: line.from,
@@ -2088,6 +2092,15 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           };
         }
       }
+    }
+  }
+
+  for (const span of htmlSpans(text)) {
+    if (span.start >= span.end || isInCode(span.from, span.start) || isInHiddenMdx(span.from, span.to)) continue;
+    marksAndLines.push(Decoration.mark({ class: "cm-md-" + span.id }).range(span.start, span.end));
+    if (!revealSyntax(span.from, span.to)) {
+      replacements.push({ from: span.from, to: span.start, deco: hiddenMark });
+      replacements.push({ from: span.end, to: span.to, deco: hiddenMark });
     }
   }
 

@@ -1,4 +1,6 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { FormatToolbar, type ToolbarHandle } from "./FormatToolbar";
+import { commands } from "./formatting";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import {
   defaultKeymap,
   history,
@@ -75,6 +77,7 @@ export interface CursorAnchorRect {
 }
 
 export interface EditorCanvasHandle {
+  format: (id: string) => void;
   setDocument: (
     content: string,
     filePath?: string | null,
@@ -281,6 +284,8 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
   ) {
     const hostRef = useRef<HTMLDivElement | null>(null);
     const viewRef = useRef<EditorView | null>(null);
+    const toolbar = useRef<ToolbarHandle>(null);
+    const [ready, setReady] = useState(false);
     const currentPathRef = useRef<string | null>(filePath);
     const tabCacheRef = useRef<
       Map<string, { state: EditorState; scrollTop: number }>
@@ -344,6 +349,11 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
           diffOverlayExtension((diffState) => onDiffRef.current(diffState)),
           placeholder("Open a folder or start writing…"),
           keymap.of([
+            ...commands.filter(c => c.shortcut).map(({ id, shortcut }) => ({
+              key: shortcut.replace("CmdOrCtrl", "Mod").replace("Period", ".")
+                .replaceAll("+", "-").replace(/[A-Z]$/, letter => letter.toLowerCase()),
+              run: () => toolbar.current?.run(id) ?? false,
+            })),
             {
               key: "Mod-s",
               run: () => {
@@ -369,13 +379,6 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
               key: "Mod-Alt-f",
               run: () => {
                 onFindShortcutRef.current?.(true);
-                return true;
-              },
-            },
-            {
-              key: "Mod-b",
-              run: () => {
-                onToggleLeftRef.current?.();
                 return true;
               },
             },
@@ -462,6 +465,9 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
             },
           }),
           EditorView.updateListener.of((update) => {
+            if (update.selectionSet || update.docChanged || update.focusChanged) {
+              toolbar.current?.refresh();
+            }
             if (update.docChanged && !suppressChangeRef.current) {
               onChangeRef.current(
                 update.state.doc,
@@ -496,6 +502,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         parent: hostRef.current,
       });
       viewRef.current = view;
+      setReady(true);
 
       return () => {
         view.destroy();
@@ -528,6 +535,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     }, [mdxIslandConfig]);
 
     useImperativeHandle(ref, () => ({
+      format(id) { toolbar.current?.run(id); },
       setDocument(
         content: string,
         nextFilePath?: string | null,
@@ -765,10 +773,15 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     }));
 
     return (
-      <div
-        className={`editor-host ${isCode ? "is-code-mode" : "is-prose-mode"}`}
-        ref={hostRef}
-      />
+      <>
+        <div
+          className={`editor-host ${isCode ? "is-code-mode" : "is-prose-mode"}`}
+          ref={hostRef}
+        />
+        {ready && filePath && !isCode && (
+          <FormatToolbar key={filePath} editor={viewRef} ref={toolbar} />
+        )}
+      </>
     );
   },
 );

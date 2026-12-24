@@ -16,6 +16,7 @@ import {
 import type { Extension } from "@codemirror/state";
 import { highlightActiveLine, lineNumbers } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
+import { typingFormats } from "./formatting";
 import { livePreviewPlugin } from "./livePreview";
 
 /**
@@ -201,6 +202,7 @@ export function extensionsForFile(
         codeLanguages: fencedCodeLanguages,
       }),
       syntaxHighlighting(writerHighlightStyle),
+      typingFormats,
       livePreviewPlugin,
     ];
   }
