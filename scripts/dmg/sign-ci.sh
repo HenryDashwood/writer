@@ -18,7 +18,12 @@ password=$(openssl rand -hex 32)
 security create-keychain -p "$password" "$keychain"
 security unlock-keychain -p "$password" "$keychain"
 printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$work/cert.p12"
-security import "$work/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+# security import rejects some OpenSSL-generated PKCS#12 containers even
+# with the right password. Repackage using macOS LibreSSL. Both temporary
+# files are encrypted with the random password and removed on exit.
+openssl pkcs12 -in "$work/cert.p12" -passin env:APPLE_CERTIFICATE_PASSWORD -aes256 -passout fd:3 -out "$work/identity.pem" 3<<< "$password"
+/usr/bin/openssl pkcs12 -export -descert -in "$work/identity.pem" -passin fd:3 -passout fd:4 -out "$work/import.p12" 3<<< "$password" 4<<< "$password"
+security import "$work/import.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application:/ {print $2}')
 [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || { echo 'Expected one Developer ID Application identity.' >&2; exit 1; }
