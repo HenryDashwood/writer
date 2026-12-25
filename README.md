@@ -34,20 +34,24 @@ cargo test --manifest-path src-tauri/Cargo.toml
 # Build standalone macOS app and install to /Applications/Writer.app
 bun run install:app
 
-# Build a local macOS disk image for testing
+# Build src-tauri/target/release/bundle/dmg/Writer.dmg for testing
 bun run tauri:dmg
 ```
 
 ## macOS releases
 
-Writer releases target Apple Silicon. The Apple Developer Account Holder must issue a Developer ID Application certificate. For local signing, install the certificate and its matching private key in your login Keychain. Use Apple's [app-specific password page](https://account.apple.com) and store the notarisation credentials interactively, then build the release image.
+Writer releases target Apple Silicon. The installer build requires Python 3.11 or later (set `PYTHON` to select an interpreter) and the Xcode command line tools. `scripts/dmg/build.sh` installs pinned packaging dependencies in a temporary environment, renders the artwork at standard and Retina resolutions and writes the Finder layout without opening a desktop session. It mounts the result read-only to check the layout, Applications link and app signature before signing the disk image.
+
+After publishing a release with this layout, the [latest installer](https://github.com/HenryDashwood/writer/releases/latest/download/Writer.dmg) has a stable filename. The updater still uses the separately signed `Writer.app.tar.gz`.
+
+The Apple Developer Account Holder must issue a Developer ID Application certificate. For local signing, install the certificate and its matching private key in your login Keychain. Use Apple's [app-specific password page](https://account.apple.com) and store the notarisation credentials interactively, then build the release image.
 
 ```bash
 xcrun notarytool store-credentials Writer-notary
 bun run release:macos
 ```
 
-The command prints the path to the signed, notarised and verified DMG under `src-tauri/target/distribution/verified/`. Set `APPLE_SIGNING_IDENTITY` to the full Developer ID Application identity if several are installed.
+The command prints the path to the signed, notarised and verified DMG at `src-tauri/target/distribution/verified/Writer.dmg`. Set `APPLE_SIGNING_IDENTITY` to the full Developer ID Application identity if several are installed.
 
 For GitHub Actions, set these repository secrets in **Settings → Secrets and variables → Actions**.
 

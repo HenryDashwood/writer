@@ -21,6 +21,10 @@ jobs:
         with:
           bun-version: '1.4.4'
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Validate release version
         run: |
           set -euo pipefail
@@ -36,7 +40,7 @@ jobs:
           bun run build:resources
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Sign and notarise both distribution formats
+      - name: Build, sign and notarise the app and updater
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -48,14 +52,28 @@ jobs:
         run: |
           set -euo pipefail
           : "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_ID:?}" "${APPLE_PASSWORD:?}" "${APPLE_TEAM_ID:?}" "${TAURI_SIGNING_PRIVATE_KEY:?}"
-          bun run tauri:build --bundles app,dmg --config src-tauri/tauri.release.conf.json -- --locked
+          bun run tauri:build --bundles app --config src-tauri/tauri.release.conf.json -- --locked
 
           bundle=src-tauri/target/release/bundle
           app="$bundle/macos/Writer.app"
-          dmg="$bundle/dmg/Writer_${GITHUB_REF_NAME#v}_aarch64.dmg"
           codesign --verify --deep --strict "$app"
           xcrun stapler validate "$app"
           syspolicy_check distribution "$app"
+
+      - name: Build and verify the Finder installer layout
+        run: bash scripts/dmg/build.sh
+
+      - name: Sign and notarise Writer.dmg
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          dmg=src-tauri/target/release/bundle/dmg/Writer.dmg
+          bash scripts/dmg/sign-ci.sh "$dmg"
           bash scripts/notarise-dmg.sh "$dmg"
 
       - name: Stage verified assets in a draft release
@@ -64,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           bundle=src-tauri/target/release/bundle
-          dmg="$bundle/dmg/Writer_${GITHUB_REF_NAME#v}_aarch64.dmg"
+          dmg="$bundle/dmg/Writer.dmg"
           update="$bundle/macos/Writer.app.tar.gz"
           signature="$update.sig"
           test -s "$update" && test -s "$signature"
