@@ -1,22 +1,32 @@
 name: Release Writer for macOS
 
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing unpublished release tag to rebuild from master
+        required: true
+        type: string
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 concurrency:
-  group: writer-release-${{ github.ref }}
+  group: writer-release-${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/master'
     runs-on: macos-15
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
@@ -26,11 +36,19 @@ jobs:
           python-version: '3.12'
 
       - name: Validate release version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           version=$(bun -p 'require("./src-tauri/tauri.conf.json").version')
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
+          # A manual retry may fix signing automation but must build the tagged app.
+          git diff --exit-code "refs/tags/$RELEASE_TAG" HEAD -- . \
+            ':(exclude).github/workflows/release-macos.yml' ':(exclude)scripts/dmg/sign-ci.sh'
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          fi
           test "$(bun -p 'require("./package.json").version')" = "$version"
           test "$(cargo pkgid --locked --manifest-path src-tauri/Cargo.toml | sed 's/.*@//')" = "$version"
 
@@ -88,18 +106,18 @@ jobs:
           test -s "$update" && test -s "$signature"
 
           jq -n \
-            --arg version "${GITHUB_REF_NAME#v}" \
-            --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/Writer.app.tar.gz" \
+            --arg version "${RELEASE_TAG#v}" \
+            --arg url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/Writer.app.tar.gz" \
             --rawfile signature "$signature" \
             '{version: $version, platforms: {"darwin-aarch64": {url: $url, signature: ($signature | rtrimstr("\n"))}}}' \
             > latest.json
 
-          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
             if [[ "$draft" != true ]]; then
               echo 'This release is already published.' >&2
               exit 1
             fi
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "Writer $GITHUB_REF_NAME"
+            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --title "Writer $RELEASE_TAG"
           fi
-          gh release upload "$GITHUB_REF_NAME" --clobber "$dmg" "$update" "$signature" latest.json
+          gh release upload "$RELEASE_TAG" --clobber "$dmg" "$update" "$signature" latest.json
