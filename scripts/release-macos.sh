@@ -17,7 +17,7 @@ profile=${WRITER_NOTARY_PROFILE:-Writer-notary}
 xcrun notarytool history --keychain-profile "$profile" --output-format json >/dev/null
 
 # Keep the normal development bundle and any verified releases separate.
-target_dir="$PWD/src-tauri/target/distribution"
+target_dir="$PWD/src-tauri/target/build.noindex/distribution"
 dmg_name=Writer.dmg
 CI=true CARGO_TARGET_DIR="$target_dir" bun run tauri:build --bundles app --target aarch64-apple-darwin -- --locked
 bundle="$target_dir/aarch64-apple-darwin/release/bundle"

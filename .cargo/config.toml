@@ -1,0 +1,3 @@
+[build]
+# Keep uninstalled Writer.app bundles out of Spotlight and Launchpad.
+target-dir = "src-tauri/target/build.noindex"

@@ -34,9 +34,11 @@ cargo test --manifest-path src-tauri/Cargo.toml
 # Build standalone macOS app and install to /Applications/Writer.app
 bun run install:app
 
-# Build src-tauri/target/release/bundle/dmg/Writer.dmg for testing
+# Build src-tauri/target/build.noindex/release/bundle/dmg/Writer.dmg for testing
 bun run tauri:dmg
 ```
+
+Cargo builds under `src-tauri/target/build.noindex` so macOS skips intermediate copies of Writer.app. If you override `CARGO_TARGET_DIR` for a custom build, use a directory ending in `.noindex` too.
 
 ## macOS releases
 
@@ -51,7 +53,7 @@ xcrun notarytool store-credentials Writer-notary
 bun run release:macos
 ```
 
-The command prints the path to the signed, notarised and verified DMG at `src-tauri/target/distribution/verified/Writer.dmg`. Set `APPLE_SIGNING_IDENTITY` to the full Developer ID Application identity if several are installed.
+The command prints the path to the signed, notarised and verified DMG at `src-tauri/target/build.noindex/distribution/verified/Writer.dmg`. Set `APPLE_SIGNING_IDENTITY` to the full Developer ID Application identity if several are installed.
 
 For GitHub Actions, set these repository secrets in **Settings → Secrets and variables → Actions**.
 

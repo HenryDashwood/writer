@@ -3,9 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Keep incremental compilation local to developer installs.
-CARGO_INCREMENTAL=1 bun run tauri build --bundles app
-target=src-tauri/target
-touch "$target/.metadata_never_index"
+target=src-tauri/target/build.noindex
+CARGO_TARGET_DIR="$PWD/$target" CARGO_INCREMENTAL=1 bun run tauri build --bundles app
 bundle="$target/release/bundle/macos/Writer.app"
 apps="${WRITER_INSTALL_DIR:-/Applications}"
 destination="$apps/Writer.app"

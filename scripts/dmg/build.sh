@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-bundle=${1:-src-tauri/target/release/bundle}
+bundle=${1:-src-tauri/target/build.noindex/release/bundle}
 app="$bundle/macos/Writer.app"
 test -x "$app/Contents/MacOS/Writer"
 mkdir -p "$bundle/dmg"
