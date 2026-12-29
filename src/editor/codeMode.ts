@@ -17,7 +17,7 @@ import type { Extension } from "@codemirror/state";
 import { highlightActiveLine, lineNumbers } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { typingFormats } from "./formatting";
-import { livePreviewPlugin } from "./livePreview";
+import { headingClipboard, livePreviewPlugin } from "./livePreview";
 
 /**
  * Editorial syntax palette driven by CSS variables in `styles.css` so it adapts
@@ -204,6 +204,7 @@ export function extensionsForFile(
       syntaxHighlighting(writerHighlightStyle),
       typingFormats,
       livePreviewPlugin,
+      headingClipboard,
     ];
   }
 

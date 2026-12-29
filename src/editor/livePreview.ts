@@ -1,6 +1,7 @@
 import { htmlSpans } from "./formatting";
 import { syntaxTree } from "@codemirror/language";
 import {
+  EditorSelection,
   type EditorState,
   type Transaction,
   Facet,
@@ -1153,6 +1154,7 @@ function findNextHeading1(doc: EditorState["doc"], startLine: number): string | 
 }
 
 const hiddenMark = Decoration.replace({});
+const hiddenHeadingPrefix = Decoration.replace({});
 
 interface Preview {
   decorations: DecorationSet;
@@ -1285,7 +1287,7 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
             replacements.push({
               from: line.from,
               to: line.from + match[1].length,
-              deco: hiddenMark,
+              deco: hiddenHeadingPrefix,
             });
           }
         }
@@ -2224,4 +2226,51 @@ export const livePreviewPlugin = StateField.define<Preview>({
     return buildLivePreviewDecorations(after);
   },
   provide: (field) => EditorView.decorations.from(field, (preview) => preview.decorations),
+});
+
+// Let CodeMirror use the same expanded range for the clipboard and deletion.
+export function headingClipboardSelection(state: EditorState): EditorSelection {
+  const { selection } = state;
+  const preview = state.field(livePreviewPlugin, false);
+  if (!preview) return selection;
+
+  const ranges = selection.ranges.map((range) => {
+    if (range.empty) return range;
+    const line = state.doc.lineAt(range.from);
+    if (range.from === line.from || range.to < line.to) return range;
+
+    let start = range.from;
+    preview.decorations.between(line.from, range.from, (from, to, deco) => {
+      if (deco === hiddenHeadingPrefix && from === line.from && range.from <= to) {
+        start = from;
+      }
+    });
+    if (start === range.from) return range;
+    return range.anchor < range.head
+      ? EditorSelection.range(start, range.to)
+      : EditorSelection.range(range.to, start);
+  });
+  return EditorSelection.create(ranges, selection.mainIndex);
+}
+
+export const headingClipboard = EditorView.domEventHandlers({
+  copy(event, { state }) {
+    if (!event.clipboardData) return false;
+    const selection = headingClipboardSelection(state);
+    if (selection.eq(state.selection)) return false;
+
+    // Copy the expanded text without changing the user's selection.
+    const text = selection.ranges
+      .filter((range) => !range.empty)
+      .map(({ from, to }) => state.sliceDoc(from, to))
+      .join(state.lineBreak);
+    event.clipboardData.setData("text/plain", text);
+    return true;
+  },
+  cut(_event, view) {
+    if (view.state.readOnly) return false;
+    const selection = headingClipboardSelection(view.state);
+    if (!selection.eq(view.state.selection)) view.dispatch({ selection });
+    return false;
+  },
 });

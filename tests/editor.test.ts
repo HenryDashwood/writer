@@ -8,7 +8,7 @@ import {
   setCommentsEffect,
   setHunksEffect,
 } from "../src/editor/diffExtension";
-import { livePreviewPlugin } from "../src/editor/livePreview";
+import { headingClipboardSelection, livePreviewPlugin } from "../src/editor/livePreview";
 import { wordCountField } from "../src/editor/wordCount";
 
 test("word counts match a full recount after edits, joins and multi-range replacements", () => {
@@ -151,4 +151,44 @@ test("review advances after accepting and rejecting edits midway through a draft
     effects: [focusHunkEffect.of("35"), removeHunkEffect.of("35")],
   }).state;
   expect(state.field(diffOverlayField).focusedId).toBe("0");
+});
+
+test("cutting a section from its visible heading includes the hidden Markdown prefix", () => {
+  const doc = "Before\n\n### Title\n\nBody\nNext";
+  const start = doc.indexOf("Title");
+  const end = doc.indexOf("Next");
+  for (const selection of [{ anchor: start, head: end }, { anchor: end, head: start }]) {
+    const state = EditorState.create({ doc, extensions, selection });
+    const { from, to } = headingClipboardSelection(state).main;
+    expect(state.sliceDoc(from, to)).toBe("### Title\n\nBody\n");
+    expect(state.update({ changes: { from, to } }).state.doc.toString()).toBe("Before\n\nNext");
+  }
+});
+
+test("only complete preview headings carry their prefix on copy and cut", () => {
+  function selected(doc: string, anchor: number, head: number, source = false) {
+    const state = EditorState.create({
+      doc,
+      extensions: extensionsForFile("draft.md", source),
+      selection: { anchor, head },
+    });
+    const { from, to } = headingClipboardSelection(state).main;
+    return state.sliceDoc(from, to);
+  }
+  expect(selected("# Title", 2, 7)).toBe("# Title");
+  expect(selected("# Title", 2, 5)).toBe("Tit");
+  expect(selected("# Title", 3, 7)).toBe("itle");
+  expect(selected("# Title", 2, 7, true)).toBe("Title");
+  expect(selected("```\n# Title\n```", 6, 11)).toBe("Title");
+});
+
+test("copy includes heading markers without moving the selection in a read-only preview", () => {
+  const state = EditorState.create({
+    doc: "## Title",
+    extensions: [extensions, EditorState.readOnly.of(true)],
+    selection: { anchor: 8, head: 3 },
+  });
+  const { from, to } = headingClipboardSelection(state).main;
+  expect(state.sliceDoc(from, to)).toBe("## Title");
+  expect(state.selection.main.head).toBe(3);
 });
