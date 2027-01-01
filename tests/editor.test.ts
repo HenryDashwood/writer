@@ -334,3 +334,19 @@ test("opening a long draft renders quotes immediately and leaves fenced examples
   expect(lines).toEqual([quote, quote + "> quoted\n".length]);
   expect(hiddenPrefix).toBe(true);
 });
+
+test("inline code preserves list markers while fenced examples stay literal", () => {
+  const doc = [
+    "- Parent", "  - Compare `abc` with `abd`", "", "1. Read `ijk`", "",
+    "- [ ] Check `xyz`", "", "~~~", "- literal", "~~~",
+  ].join("\n");
+  const state = EditorState.create({ doc, extensions, selection: { anchor: doc.length } });
+  const listLines: number[] = [];
+  const code: string[] = [];
+  state.field(livePreviewPlugin).decorations.between(0, doc.length, (from, to, deco) => {
+    if (deco.spec.class?.includes("cm-md-list-line")) listLines.push(state.doc.lineAt(from).number);
+    if (deco.spec.class === "cm-md-code") code.push(state.sliceDoc(from, to));
+  });
+  expect(listLines).toEqual([1, 2, 4, 6]);
+  expect(code).toEqual(["`abc`", "`abd`", "`ijk`", "`xyz`"]);
+});

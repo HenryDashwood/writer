@@ -1631,7 +1631,9 @@ function buildLivePreviewDecorations(state: EditorState, opening = false): Previ
 
   while (ln <= doc.lines) {
     const line = doc.line(ln);
-    if (isInCode(line.from, line.to)) {
+    // Only skip line prefixes inside code. Inline code later in a list item
+    // must not suppress its bullet, checkbox or number.
+    if (isInCode(line.from, line.from + 1)) {
       ln++;
       continue;
     }

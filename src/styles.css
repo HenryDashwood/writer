@@ -624,6 +624,9 @@ button {
   background-color: color-mix(in srgb, var(--link) 26%, transparent);
 }
 
+/* CodeMirror measures the first rendered line's padding plus negative
+   text-indent for every multi-line selection. Keep that sum constant and
+   put extra indentation in margins or borders. */
 .editor-host .cm-line {
   --line-inset: 12px;
   padding: 0 var(--line-inset);
@@ -682,8 +685,7 @@ button {
   font-size: 13.5px;
   line-height: 1.55;
   background: var(--code-bg);
-  padding-left: 16px !important;
-  padding-right: 16px !important;
+  border-inline: 4px solid transparent;
 }
 
 .cm-md-codeblock-open {
@@ -752,9 +754,9 @@ button {
 }
 
 .cm-md-quote {
-  margin-left: var(--line-inset);
-  border-left: 3px solid var(--border);
-  padding-left: 16px !important;
+  margin-left: calc(var(--line-inset) + 3px);
+  border-left: 4px solid transparent;
+  box-shadow: -3px 0 var(--border);
   color: var(--muted);
   font-style: italic;
 }
@@ -763,16 +765,17 @@ button {
 .editor-host.is-prose-mode .cm-md-list-line {
   padding-top: 2px;
   padding-bottom: 2px;
+  margin-left: calc(0.3em + var(--list-depth, 0) * 1.45em);
+  padding-left: calc(var(--line-inset) + var(--hanging-indent));
+  text-indent: calc(-1 * var(--hanging-indent));
 }
 
 .editor-host.is-prose-mode .cm-md-ul-line {
-  padding-left: calc(12px + 1.55em + var(--list-depth, 0) * 1.45em) !important;
-  text-indent: -1.25em;
+  --hanging-indent: 1.25em;
 }
 
 .editor-host.is-prose-mode .cm-md-ol-line {
-  padding-left: calc(12px + 1.9em + var(--list-depth, 0) * 1.45em) !important;
-  text-indent: -1.6em;
+  --hanging-indent: 1.6em;
 }
 
 /* Never let negative hanging text-indent inherit into inline-block/inline-flex widgets
