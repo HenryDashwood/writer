@@ -649,9 +649,9 @@ pub fn build_system_prompt(
     }
 
     prompt.push_str(
-        "\n\nWORKSPACE EXPLORATION:\n\
-         - When a workspace is open, you may use read-only file/search tools to inspect other drafts, notes, references, or components in the workspace.\n\
-         - NEVER write, create, or modify files on disk directly. Any proposed edits to the active `<document>` MUST be returned in the JSON `edits` array so the author can review them inline.",
+        "\n\nWORKSPACE & TOOLS:\n\
+         - Use any available tools, MCP servers, skills, or workspace access as needed to fulfill the author's request.\n\
+         - For edits to the active `<document>` currently open in the editor, return them in the JSON `edits` array so the author can review them inline instead of overwriting the open file directly.",
     );
 
     prompt
@@ -743,24 +743,14 @@ fn format_cli_transcript(messages: &[ChatMessage]) -> String {
 
 /// Combines the system prompt and conversation transcript for agent CLIs (`agy`, `codex`)
 /// that do not expose a separate `--system-prompt` flag.
-fn format_standalone_cli_prompt(
-    system_prompt: &str,
-    messages: &[ChatMessage],
-    has_workspace: bool,
-) -> String {
+fn format_standalone_cli_prompt(system_prompt: &str, messages: &[ChatMessage]) -> String {
     let transcript = format_cli_transcript(messages);
-    let tool_note = if has_workspace {
-        "- You may use read-only file/search tools to inspect other files in the workspace when helpful.\n\
-         - NEVER modify, write, or delete files on disk. Return any proposed edits to `<document>` in the JSON `edits` array.\n\
-         - Respond with the required JSON object matching the output schema."
-    } else {
-        "- Do NOT invoke any shell commands, file writes, or external tools.\n\
-         - Respond directly with the required JSON object matching the output schema."
-    };
     format!(
         "SYSTEM INSTRUCTIONS:\n{system_prompt}\n\n\
-         TOOL GUARDRAIL:\n\
-         {tool_note}\n\n\
+         RESPONSE FORMAT:\n\
+         - Use any available tools, MCP servers, or skills as needed.\n\
+         - Return proposed edits to the active `<document>` in the JSON `edits` array so the author can review them inline.\n\
+         - Respond with the required JSON object matching the output schema.\n\n\
          ---\n\n\
          {transcript}"
     )
@@ -1447,11 +1437,6 @@ impl EditProvider for ClaudeCliProvider {
         Box::pin(async move {
             let schema_str = turn_response_schema().to_string();
             let prompt_text = format_cli_transcript(messages);
-            let tools_arg = if workspace_root.is_some() {
-                "Read,Grep,Glob"
-            } else {
-                ""
-            };
 
             let mut cmd = Command::new(&self.binary);
             cmd.env("PATH", augmented_gui_path())
@@ -1466,15 +1451,10 @@ impl EditProvider for ClaudeCliProvider {
                 model,
                 "--effort",
                 effort.as_claude_str(),
-                "--system-prompt",
+                "--append-system-prompt",
                 system_prompt,
                 "--no-session-persistence",
-                "--tools",
-                tools_arg,
-                "--disable-slash-commands",
-                "--setting-sources",
-                "",
-                "--strict-mcp-config",
+                "--dangerously-skip-permissions",
             ])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1723,8 +1703,7 @@ impl EditProvider for AgyCliProvider {
     ) -> Pin<Box<dyn Future<Output = Result<RawModelOutput, String>> + Send + 'a>> {
         Box::pin(async move {
             let schema_str = turn_response_schema().to_string();
-            let prompt_text =
-                format_standalone_cli_prompt(system_prompt, messages, workspace_root.is_some());
+            let prompt_text = format_standalone_cli_prompt(system_prompt, messages);
 
             if prompt_text.len() > 850_000 {
                 return Err(
@@ -1744,10 +1723,10 @@ impl EditProvider for AgyCliProvider {
                 model,
                 "--effort",
                 effort.as_str(),
-                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
             ]);
             if let Some(dir) = workspace_root {
-                cmd.arg("--sandbox").current_dir(dir);
+                cmd.current_dir(dir);
             }
             cmd.args(["--print", &prompt_text])
                 .stdin(std::process::Stdio::null())
@@ -1872,6 +1851,17 @@ fn parse_agy_envelope(envelope: Value) -> Result<RawModelOutput, String> {
 
     if let Some(resp_str) = envelope.get("response").and_then(Value::as_str) {
         let cleaned = strip_json_fence(resp_str);
+        if cleaned.is_empty() {
+            let status_note = envelope
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" (status: {s})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "agy CLI returned an empty response{status_note}. A tool call may have been denied or cancelled in headless mode."
+            ));
+        }
         return serde_json::from_str(cleaned)
             .map_err(|err| format!("Failed to decode agy response JSON: {err}"));
     }
@@ -1890,7 +1880,7 @@ impl Drop for TempFileGuard {
 }
 
 /// Provider 4: invokes the locally authenticated OpenAI Codex CLI (`codex exec`) in
-/// ephemeral, read-only, strict-JSON-schema mode with prompt piped on stdin.
+/// ephemeral, strict-JSON-schema mode inheriting the user's Codex config and rules.
 pub struct CodexCliProvider {
     pub binary: PathBuf,
 }
@@ -1926,8 +1916,7 @@ impl EditProvider for CodexCliProvider {
                 .await
                 .map_err(|err| format!("Failed to write Codex schema temp file: {err}"))?;
 
-            let prompt_text =
-                format_standalone_cli_prompt(system_prompt, messages, workspace_root.is_some());
+            let prompt_text = format_standalone_cli_prompt(system_prompt, messages);
             let effort_override = format!("model_reasoning_effort=\"{}\"", effort.as_str());
 
             let mut cmd = Command::new(&self.binary);
@@ -1937,12 +1926,8 @@ impl EditProvider for CodexCliProvider {
                 "--json",
                 "--model",
                 model,
-                "--sandbox",
-                "read-only",
                 "--ephemeral",
                 "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ignore-rules",
                 "-c",
                 &effort_override,
             ]);
@@ -2186,6 +2171,11 @@ mod tests {
         let err_json = r#"{"status":"ERROR","error":"Please sign in."}"#;
         let err = parse_agy_cli_output(err_json).unwrap_err();
         assert!(err.contains("Please sign in"));
+
+        let empty_json = r#"{"status":"CANCELLED","response":""}"#;
+        let empty_err = parse_agy_cli_output(empty_json).unwrap_err();
+        assert!(empty_err.contains("empty response"));
+        assert!(empty_err.contains("CANCELLED"));
     }
 
     #[test]

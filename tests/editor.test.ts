@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { insertNewlineContinueMarkup } from "@codemirror/lang-markdown";
 import { EditorSelection, EditorState, RangeSet } from "@codemirror/state";
 import { extensionsForFile } from "../src/editor/codeMode";
 import {
@@ -8,7 +9,7 @@ import {
   setCommentsEffect,
   setHunksEffect,
 } from "../src/editor/diffExtension";
-import { headingClipboardSelection, livePreviewPlugin } from "../src/editor/livePreview";
+import { headingClipboardSelection, livePreviewPlugin, mdxIslandConfigFacet } from "../src/editor/livePreview";
 import { wordCountField } from "../src/editor/wordCount";
 
 test("word counts match a full recount after edits, joins and multi-range replacements", () => {
@@ -36,6 +37,29 @@ test("word counts match a full recount after edits, joins and multi-range replac
 });
 
 const extensions = [extensionsForFile("draft.mdx"), diffOverlayField, EditorState.allowMultipleSelections.of(true)];
+
+test("Enter shows the next bullet before typing, including nested bullets", () => {
+  for (const doc of ["- First", "- Parent\n  - First"]) {
+    let state = EditorState.create({ doc, extensions, selection: { anchor: doc.length } });
+    const first = state.doc.lineAt(doc.length).from;
+    function markerAt(from: number) {
+      const iter = state.field(livePreviewPlugin).decorations.iter(from);
+      while (iter.value && iter.from === from) {
+        if (iter.value.spec.widget) return iter.value.spec.widget;
+        iter.next();
+      }
+    }
+    const bullet = markerAt(first);
+    expect(bullet).toBeDefined();
+    expect(insertNewlineContinueMarkup({ state, dispatch: tr => { state = tr.state; } })).toBe(true);
+    const { from, to } = state.doc.lineAt(state.selection.main.head);
+    expect(markerAt(from)).toEqual(bullet);
+    state = state.update({ selection: { anchor: to - 1 } }).state;
+    expect(markerAt(from)).toBeUndefined();
+    state = state.update({ selection: { anchor: to } }).state;
+    expect(markerAt(from)).toEqual(bullet);
+  }
+});
 
 test("moving within prose preserves the preview and diff state, entering markup rebuilds", () => {
   const state = EditorState.create({ doc: "Hello **world**", extensions });
@@ -73,6 +97,22 @@ test("comments invalidate the preview even when the cursor stays still", () => {
     id: "1", byte_start: 5, byte_end: 6, utf16_start: 5, utf16_end: 6, anchor: "x", body: "Check",
   }]) }).state;
   expect(next.field(livePreviewPlugin).decorations.size).toBeLessThan(state.field(livePreviewPlugin).decorations.size);
+});
+
+test("empty documents keep prose height while paragraph gaps stay compact", () => {
+  function spacers(state: EditorState) {
+    const positions: number[] = [];
+    state.field(livePreviewPlugin).decorations.between(0, state.doc.length, (from, _, deco) => {
+      if (deco.spec.class === "cm-md-blank-line") positions.push(from);
+    });
+    return positions;
+  }
+
+  const empty = EditorState.create({ doc: "", extensions });
+  expect(spacers(empty)).toEqual([]);
+  const prose = empty.update({ changes: { from: 0, insert: "A\n\nB" } }).state;
+  expect(spacers(prose)).toEqual([2]);
+  expect(spacers(prose.update({ changes: { from: 0, to: prose.doc.length } }).state)).toEqual([]);
 });
 
 function expectFreshPreview(state: EditorState) {
@@ -153,6 +193,92 @@ test("review advances after accepting and rejecting edits midway through a draft
   expect(state.field(diffOverlayField).focusedId).toBe("0");
 });
 
+test("layout-wrapper divs and sr-only tags fold cleanly without swallowing inner prose or islands", () => {
+  const islandExtensions = [
+    ...extensions,
+    mdxIslandConfigFacet.of({
+      enabled: true,
+      baseUrl: "http://127.0.0.1:1234",
+      filePath: "/tmp/page.mdx",
+      theme: "dark",
+      revision: 1,
+    }),
+  ];
+  const doc = [
+    '<div className="relative max-w-[1200px]!">',
+    '<div className="absolute top-0 right-0">',
+    "  <ThemePicker />",
+    "</div>",
+    "",
+    '<h1 className="sr-only">Henry Dashwood</h1>',
+    "",
+    '<div className="flex">',
+    "  <Image />",
+    "</div>",
+    "",
+    "<HomeContents />",
+    "",
+    '<div className="max-w-3xl">',
+    "",
+    "## Work & projects",
+    "",
+    "Paragraph one.",
+    "",
+    "</div>",
+    "",
+    "</div>",
+  ].join("\n");
+
+  const prosePos = doc.indexOf("Paragraph one.");
+  const state = EditorState.create({
+    doc,
+    selection: { anchor: prosePos },
+    extensions: islandExtensions,
+  });
+
+  const decos = state.field(livePreviewPlugin).decorations;
+  const widgetRanges: Array<{ from: number; to: number; block: boolean; name: string }> = [];
+  const iter = decos.iter();
+  while (iter.value) {
+    const widget = iter.value.spec.widget;
+    if (widget) {
+      widgetRanges.push({
+        from: iter.from,
+        to: iter.to,
+        block: Boolean(iter.value.spec.block),
+        name: widget.constructor.name,
+      });
+    }
+    iter.next();
+  }
+
+  // Outer layout div and inner max-w-3xl div should NOT become giant block islands;
+  // instead ThemePicker div, flex div, and HomeContents should each be their own island.
+  const islands = widgetRanges.filter((w) => w.name === "MdxIslandWidget");
+  expect(islands.length).toBe(3);
+
+  // Opening/closing layout divs and sr-only h1 should fold into JsxPillWidgets.
+  const pills = widgetRanges.filter((w) => w.name === "JsxPillWidget");
+  expect(pills.length).toBe(5);
+
+  // Cached preview must still match fresh rendering when moving cursor across the doc.
+  let moving = state;
+  for (let i = 0; i <= doc.length; i += 7) {
+    moving = moving.update({ selection: { anchor: i } }).state;
+    const fresh = EditorState.create({
+      doc,
+      selection: { anchor: i },
+      extensions: islandExtensions,
+    });
+    expect(
+      RangeSet.eq(
+        [moving.field(livePreviewPlugin).decorations],
+        [fresh.field(livePreviewPlugin).decorations],
+      ),
+    ).toBe(true);
+  }
+});
+
 test("cutting a section from its visible heading includes the hidden Markdown prefix", () => {
   const doc = "Before\n\n### Title\n\nBody\nNext";
   const start = doc.indexOf("Title");
@@ -191,4 +317,20 @@ test("copy includes heading markers without moving the selection in a read-only 
   const { from, to } = headingClipboardSelection(state).main;
   expect(state.sliceDoc(from, to)).toBe("## Title");
   expect(state.selection.main.head).toBe(3);
+});
+
+test("opening a long draft renders quotes immediately and leaves fenced examples alone", () => {
+  const intro = ("A paragraph of ordinary prose. ".repeat(10) + "\n\n").repeat(14);
+  const example = "~~~\n> literal\n~~~\n\n";
+  const quote = intro.length + example.length;
+  const doc = intro + example + "> quoted\ncontinued\n\n" + intro.repeat(5);
+  const state = EditorState.create({ doc, extensions });
+  const lines: number[] = [];
+  let hiddenPrefix = false;
+  state.field(livePreviewPlugin).decorations.between(0, doc.length, (from, to, deco) => {
+    if (deco.spec.class === "cm-md-quote") lines.push(from);
+    if (from === quote && to === quote + 2) hiddenPrefix = true;
+  });
+  expect(lines).toEqual([quote, quote + "> quoted\n".length]);
+  expect(hiddenPrefix).toBe(true);
 });

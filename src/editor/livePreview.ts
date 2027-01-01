@@ -1,5 +1,5 @@
 import { htmlSpans } from "./formatting";
-import { syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import {
   EditorSelection,
   type EditorState,
@@ -76,21 +76,25 @@ function ensureIslandResizeListener() {
       data?.type === "writer-island-height" &&
       typeof data.id === "string" &&
       typeof data.height === "number" &&
-      data.height > 0
+      data.height >= 0
     ) {
-      const clamped = Math.min(Math.max(Math.ceil(data.height) + 2, 24), 2200);
+      const isEmpty = data.height === 0;
+      const clamped = isEmpty
+        ? 0
+        : Math.min(Math.max(Math.ceil(data.height) + 2, 24), 2200);
       const prevCached = islandHeights.get(data.id);
       islandHeights.set(data.id, clamped);
 
       const entry = islandEntries.get(data.id);
       if (!entry) return;
-      const { iframe, view } = entry;
+      const { iframe, wrapper, view } = entry;
       const prevHeight =
         Number.parseFloat(iframe.style.height) ||
         prevCached ||
         iframe.getBoundingClientRect().height;
       const delta = clamped - prevHeight;
-      if (Math.abs(delta) <= 1) return;
+      const wasEmpty = wrapper.classList.contains("cm-mdx-island-empty");
+      if (Math.abs(delta) <= 1 && wasEmpty === isEmpty) return;
 
       // If this island sits above the visible viewport, compensate scrollTop
       // synchronously so expanding/shrinking never pushes the reader's view.
@@ -99,6 +103,7 @@ function ensureIslandResizeListener() {
       const iframeRect = iframe.getBoundingClientRect();
       const isAboveViewport = iframeRect.bottom <= scrollerRect.top + 4;
 
+      wrapper.classList.toggle("cm-mdx-island-empty", isEmpty);
       iframe.style.height = `${clamped}px`;
       if (isAboveViewport && scroller.scrollTop > 0) {
         scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
@@ -156,20 +161,39 @@ class JsxPillWidget extends WidgetType {
   constructor(
     private readonly tagName: string,
     private readonly isClosing: boolean,
+    private readonly detail?: string,
+    private readonly muted = false,
   ) {
     super();
   }
 
   eq(other: JsxPillWidget): boolean {
-    return this.tagName === other.tagName && this.isClosing === other.isClosing;
+    return (
+      this.tagName === other.tagName &&
+      this.isClosing === other.isClosing &&
+      this.detail === other.detail &&
+      this.muted === other.muted
+    );
   }
 
   toDOM(): HTMLElement {
     const el = document.createElement("span");
     el.className = this.isClosing
       ? "cm-jsx-pill cm-jsx-closing"
-      : "cm-jsx-pill";
-    el.textContent = this.isClosing ? `/${this.tagName}` : `⬡ ${this.tagName}`;
+      : this.muted
+        ? "cm-jsx-pill cm-jsx-muted"
+        : "cm-jsx-pill";
+    if (this.isClosing) {
+      el.textContent = `/${this.tagName}`;
+    } else if (this.muted) {
+      el.textContent = this.detail
+        ? `${this.tagName} · ${this.detail}`
+        : this.tagName;
+    } else {
+      el.textContent = this.detail
+        ? `⬡ ${this.tagName} · ${this.detail}`
+        : `⬡ ${this.tagName}`;
+    }
     el.title = "Click to edit MDX tag";
     return el;
   }
@@ -177,6 +201,14 @@ class JsxPillWidget extends WidgetType {
   ignoreEvent(): boolean {
     return false;
   }
+}
+
+function summarizeIslandTag(tagName: string, jsx: string): string {
+  if (tagName === "div") {
+    const nestedComponent = /<([A-Z][A-Za-z0-9._-]*)/.exec(jsx);
+    if (nestedComponent) return nestedComponent[1];
+  }
+  return tagName;
 }
 
 class MdxIslandWidget extends WidgetType {
@@ -196,8 +228,10 @@ class MdxIslandWidget extends WidgetType {
   }
 
   get estimatedHeight(): number {
+    const cached = islandHeights.get(this.islandId);
+    if (cached === 0) return 32;
     const defaultHeight = this.tagName === "details" ? 28 : 360;
-    const contentHeight = islandHeights.get(this.islandId) ?? defaultHeight;
+    const contentHeight = cached ?? defaultHeight;
     return this.tagName === "details" ? contentHeight : contentHeight + 40;
   }
 
@@ -215,11 +249,25 @@ class MdxIslandWidget extends WidgetType {
   toDOM(view: EditorView): HTMLElement {
     ensureIslandResizeListener();
 
+    const cachedHeight = islandHeights.get(this.islandId);
+    const isInitiallyEmpty = cachedHeight === 0;
+
     const wrapper = document.createElement("div");
     wrapper.className =
       this.tagName === "details"
         ? "cm-mdx-island cm-mdx-island-details"
         : "cm-mdx-island cm-mdx-island-figure";
+    if (isInitiallyEmpty) {
+      wrapper.classList.add("cm-mdx-island-empty");
+    }
+
+    const revealSource = (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetPos = Math.min(this.pos, view.state.doc.length);
+      view.dispatch({ selection: { anchor: targetPos } });
+      view.focus();
+    };
 
     const controls = document.createElement("span");
     controls.className = "cm-mdx-island-controls";
@@ -235,22 +283,23 @@ class MdxIslandWidget extends WidgetType {
     editBtn.className = "cm-mdx-island-btn";
     editBtn.textContent = "Edit";
     editBtn.title = `Reveal <${this.tagName}> source`;
-    editBtn.onmousedown = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const targetPos = Math.min(this.pos, view.state.doc.length);
-      view.dispatch({ selection: { anchor: targetPos } });
-      view.focus();
-    };
+    editBtn.onmousedown = revealSource;
 
     controls.appendChild(reloadBtn);
     controls.appendChild(editBtn);
+
+    const emptyPill = document.createElement("button");
+    emptyPill.type = "button";
+    emptyPill.className = "cm-mdx-island-empty-pill";
+    emptyPill.textContent = `⬡ ${summarizeIslandTag(this.tagName, this.jsx)}`;
+    emptyPill.title = `Click to edit <${this.tagName}>`;
+    emptyPill.onmousedown = revealSource;
 
     const iframe = document.createElement("iframe");
     iframe.className = "cm-mdx-island-frame";
     iframe.title = this.tagName;
     const defaultHeight = this.tagName === "details" ? 28 : 360;
-    const initialHeight = islandHeights.get(this.islandId) ?? defaultHeight;
+    const initialHeight = isInitiallyEmpty ? 0 : (cachedHeight ?? defaultHeight);
     iframe.style.height = `${initialHeight}px`;
 
     const buildSrc = (nonce: number) =>
@@ -268,6 +317,7 @@ class MdxIslandWidget extends WidgetType {
     };
 
     wrapper.appendChild(controls);
+    wrapper.appendChild(emptyPill);
     wrapper.appendChild(iframe);
     return wrapper;
   }
@@ -1143,6 +1193,16 @@ function matchStandaloneComponentBlock(
   };
 }
 
+function isLayoutWrapperDiv(source: string): boolean {
+  const openEnd = source.indexOf(">");
+  const closeStart = source.lastIndexOf("</div>");
+  if (openEnd < 0 || closeStart <= openEnd) return false;
+  const inner = source.slice(openEnd + 1, closeStart);
+  if (/^[ \t]*#{1,6}[ \t]+\S/m.test(inner)) return true;
+  if (!/<[A-Za-z/]/.test(inner) && /\n[ \t]*\n/.test(inner)) return true;
+  return false;
+}
+
 function findNextHeading1(doc: EditorState["doc"], startLine: number): string | null {
   for (let ln = startLine; ln <= Math.min(doc.lines, startLine + 6); ln++) {
     const t = doc.line(ln).text.trim();
@@ -1163,7 +1223,7 @@ interface Preview {
   mapFrom: number;
 }
 
-function buildLivePreviewDecorations(state: EditorState): Preview {
+function buildLivePreviewDecorations(state: EditorState, opening = false): Preview {
   // Intersect the intervals where every selection-dependent decision stays
   // unchanged. Both endpoints of a Markdown construct count as inside it.
   const { ranges, main } = state.selection;
@@ -1202,7 +1262,16 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
   const lineDecorated = new Set<number>();
 
   // 1. Walk the Markdown syntax tree.
-  syntaxTree(state).iterate({
+  let tree = syntaxTree(state);
+  // CodeMirror's initial parse can end before the first screen of prose.
+  // Give nearby quotes a bounded head start without parsing on every edit.
+  if (opening) {
+    const end = Math.min(doc.length, 12_000);
+    if (tree.length < end && /^ {0,3}>/m.test(text.slice(tree.length, end))) {
+      tree = ensureSyntaxTree(state, end, 8) ?? tree;
+    }
+  }
+  tree.iterate({
     enter(node) {
       const name = node.name;
       const nFrom = node.from;
@@ -1596,7 +1665,8 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
     // Blank spacer line in prose: steady 1rem (16px) height whether focused or not,
     // matching website paragraph spacing with zero vertical jump when clicked.
     if (line.text.trim() === "") {
-      if (!lineDecorated.has(line.from)) {
+      // The empty document needs normal prose height for the placeholder and caret.
+      if (doc.length > 0 && !lineDecorated.has(line.from)) {
         lineDecorated.add(line.from);
         marksAndLines.push(
           Decoration.line({ class: "cm-md-blank-line" }).range(line.from),
@@ -1807,6 +1877,27 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
     const block = /^\s*<(u|mark|sup|sub)>/.test(line.text)
       ? null : matchStandaloneComponentBlock(text, line.from, line.text);
     if (block) {
+      // Page/prose layout wrapper `<div>`s (containing Markdown headings or
+      // multi-paragraph pure prose) stay transparent so their contents edit
+      // natively instead of turning the whole section into an opaque iframe.
+      if (block.tagName === "div" && isLayoutWrapperDiv(block.source)) {
+        if (
+          !selectionTouches(line.from, line.to) &&
+          !activeOverlayTouches(state, line.from, line.to)
+        ) {
+          replacements.push({
+            from: line.from,
+            to: line.to,
+            deco: Decoration.replace({
+              widget: new JsxPillWidget("div", false, undefined, true),
+            }),
+          });
+          mdxHiddenRanges.push([line.from, line.to]);
+        }
+        ln++;
+        continue;
+      }
+
       const endLn = doc.lineAt(block.to).number;
       const canRenderIsland =
         islandCfg.enabled &&
@@ -1836,6 +1927,54 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
         ln = endLn + 1;
         continue;
       }
+    }
+
+    // Standalone closing `</div>` from a layout wrapper: fold into a quiet pill when unfocused.
+    if (/^\s*<\/div>\s*$/.test(line.text)) {
+      if (
+        !selectionTouches(line.from, line.to) &&
+        !activeOverlayTouches(state, line.from, line.to)
+      ) {
+        replacements.push({
+          from: line.from,
+          to: line.to,
+          deco: Decoration.replace({
+            widget: new JsxPillWidget("div", true),
+          }),
+        });
+        mdxHiddenRanges.push([line.from, line.to]);
+      }
+      ln++;
+      continue;
+    }
+
+    // Standalone single-line screen-reader HTML element (e.g. `<h1 className="sr-only">Title</h1>`).
+    const srOnlyMatch =
+      /^\s*<(h[1-6]|span|p)\b[^>]*\bsr-only\b[^>]*>([^<]*)<\/\1>\s*$/.exec(
+        line.text,
+      );
+    if (srOnlyMatch) {
+      if (
+        !selectionTouches(line.from, line.to) &&
+        !activeOverlayTouches(state, line.from, line.to)
+      ) {
+        const label = srOnlyMatch[2].trim();
+        replacements.push({
+          from: line.from,
+          to: line.to,
+          deco: Decoration.replace({
+            widget: new JsxPillWidget(
+              `${srOnlyMatch[1]}.sr-only`,
+              false,
+              label || undefined,
+              true,
+            ),
+          }),
+        });
+        mdxHiddenRanges.push([line.from, line.to]);
+      }
+      ln++;
+      continue;
     }
 
     // Bullet, task, and ordered Markdown lists with clean hanging indentation.
@@ -1886,7 +2025,8 @@ function buildLivePreviewDecorations(state: EditorState): Preview {
           }).range(line.from),
         );
       }
-      if (!revealSyntax(line.from, markerEnd)) {
+      // The caret after the space is already in the item body, even on an empty item.
+      if (!revealSyntax(line.from, markerEnd - 1)) {
         replacements.push({
           from: line.from,
           to: markerEnd,
@@ -2199,7 +2339,7 @@ function mapProseEdit(value: Preview, tr: Transaction): Preview | null {
 }
 
 export const livePreviewPlugin = StateField.define<Preview>({
-  create: buildLivePreviewDecorations,
+  create: (state) => buildLivePreviewDecorations(state, true),
   update(value, tr) {
     const before = tr.startState;
     const after = tr.state;

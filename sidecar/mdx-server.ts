@@ -658,6 +658,8 @@ import { createRoot } from "react-dom/client";
 import MDXContent from "writer-virtual:mdx";
 ${mdxComponentsImport}
 
+const ISLAND_LABEL = ${JSON.stringify(extractIslandLabel(islandJsx ?? ""))};
+
 class PreviewErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
@@ -668,11 +670,25 @@ class PreviewErrorBoundary extends React.Component {
   }
   render() {
     if (this.state.error) {
+      const msg = String(this.state.error?.message || this.state.error);
+      if (
+        /async.*component|Objects are not valid as a React child.*Promise|(?:existsSync|readdirSync|readFileSync|statSync|readFile|readdir|cwd) is not a function|process is not defined|server-only/i.test(
+          msg,
+        )
+      ) {
+        return React.createElement(
+          "div",
+          { className: "writer-server-component" },
+          React.createElement("span", { className: "writer-server-badge" }, ISLAND_LABEL),
+          React.createElement("span", { className: "writer-server-sep" }, "·"),
+          React.createElement("span", null, "Server Component (preview unavailable)")
+        );
+      }
       return React.createElement(
         "div",
         { className: "writer-preview-error" },
         React.createElement("strong", null, "Component render error: "),
-        String(this.state.error?.message || this.state.error)
+        msg
       );
     }
     return this.props.children;
@@ -708,7 +724,11 @@ function App() {
       "div",
       { className: ${JSON.stringify(mode === "island" ? "writer-island-root" : "prose-content writer-full-root")} },
       headerEl,
-      React.createElement(MDXContent, { components })
+      React.createElement(
+        React.Suspense,
+        { fallback: null },
+        React.createElement(MDXContent, { components })
+      )
     )
   );
 }
@@ -726,11 +746,9 @@ ${
 const islandId = ${JSON.stringify(islandId ?? "")};
 function reportHeight() {
   const el = document.getElementById("root");
-  if (!el) return;
-  const h = Math.ceil(el.getBoundingClientRect().height);
-  if (h > 0) {
-    window.parent.postMessage({ type: "writer-island-height", id: islandId, height: h }, "*");
-  }
+  if (!el || !el.firstElementChild) return;
+  const h = Math.ceil(Math.max(el.getBoundingClientRect().height, el.scrollHeight));
+  window.parent.postMessage({ type: "writer-island-height", id: islandId, height: h }, "*");
 }
 const ro = new ResizeObserver(reportHeight);
 if (mountEl) ro.observe(mountEl);
@@ -817,6 +835,12 @@ body {
 .writer-island-root { padding: 4px 2px; }
 .writer-island-root figure { margin-top: 8px !important; margin-bottom: 8px !important; }
 .writer-preview-error { padding: 12px 14px; border-radius: 8px; background: #fdf0ee; border: 1px solid #f0c7c2; color: #963226; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; white-space: pre-wrap; }
+body[data-theme="dark"] .writer-preview-error { background: rgba(180, 62, 50, 0.16); border-color: rgba(240, 140, 130, 0.35); color: #f2b8b2; }
+.writer-server-component { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(128, 120, 108, 0.28); background: rgba(128, 120, 108, 0.08); color: #6b6458; font-family: ui-sans-serif, -apple-system, sans-serif; font-size: 12.5px; line-height: 1.4; }
+body[data-theme="dark"] .writer-server-component { border-color: rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.05); color: #a9a296; }
+.writer-server-badge { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #3a3630; }
+body[data-theme="dark"] .writer-server-badge { color: #d6cfc2; }
+.writer-server-sep { opacity: 0.5; }
 `;
 
   if (!project.root || !project.globalsCssPath) {
@@ -926,6 +950,40 @@ body[data-theme="dark"] .text-gray-600 {
   font-size: 12.5px;
   white-space: pre-wrap;
 }
+body[data-theme="dark"] .writer-preview-error {
+  background: rgba(180, 62, 50, 0.16);
+  border-color: rgba(240, 140, 130, 0.35);
+  color: #f2b8b2;
+}
+.writer-server-component {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 120, 108, 0.28);
+  background: rgba(128, 120, 108, 0.08);
+  color: #6b6458;
+  font-family: ui-sans-serif, -apple-system, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+body[data-theme="dark"] .writer-server-component {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #a9a296;
+}
+.writer-server-badge {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  color: #3a3630;
+}
+body[data-theme="dark"] .writer-server-badge {
+  color: #d6cfc2;
+}
+.writer-server-sep {
+  opacity: 0.5;
+}
 `;
       cssCache.clear();
       cssCache.set(cacheKey, combined);
@@ -981,18 +1039,93 @@ function renderHtmlPage(opts: {
 </html>`;
 }
 
-function renderErrorHtml(message: string, mode: "full" | "island", islandId?: string): string {
+function isServerComponentBundleError(message: string): boolean {
+  return (
+    /(?:Could not resolve|Cannot find module|Failed to resolve).*["'](?:node:[a-z0-9_/-]+|fs|fs\/promises|path|os|crypto|child_process|stream|net|tls|http|https|zlib|worker_threads|server-only|next\/headers|next\/cache|next\/cookies)["']/i.test(
+      message,
+    ) ||
+    /Browser target does not support/i.test(message) ||
+    /\bserver-only\b/i.test(message)
+  );
+}
+
+function extractIslandLabel(jsx: string): string {
+  const m = /^\s*<([A-Z][A-Za-z0-9._-]*)/.exec(jsx);
+  return m ? `<${m[1]} />` : "Component";
+}
+
+function renderServerComponentHtml(
+  label: string,
+  theme: string,
+  mode: "full" | "island",
+  islandId?: string,
+): string {
+  const escaped = label
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const isDark = theme === "dark";
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      body { margin: 0; padding: 2px 0; background: transparent; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif; }
+      .notice {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-radius: 8px;
+        border: 1px solid ${isDark ? "rgba(255, 255, 255, 0.14)" : "rgba(128, 120, 108, 0.28)"};
+        background: ${isDark ? "rgba(255, 255, 255, 0.05)" : "rgba(128, 120, 108, 0.08)"};
+        color: ${isDark ? "#a9a296" : "#6b6458"};
+        font-size: 12.5px;
+        line-height: 1.4;
+      }
+      .tag { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: ${isDark ? "#d6cfc2" : "#3a3630"}; }
+      .sep { opacity: 0.5; }
+    </style>
+  </head>
+  <body>
+    <div id="root" class="notice"><span class="tag">${escaped}</span><span class="sep">·</span><span>Server Component (preview unavailable)</span></div>
+    ${
+      mode === "island"
+        ? `<script>
+            const h = Math.ceil(document.getElementById("root").getBoundingClientRect().height) + 4;
+            window.parent.postMessage({ type: "writer-island-height", id: ${JSON.stringify(islandId ?? "")}, height: h }, "*");
+           </script>`
+        : ""
+    }
+  </body>
+</html>`;
+}
+
+function renderErrorHtml(
+  message: string,
+  mode: "full" | "island",
+  islandId?: string,
+  theme = "light",
+): string {
   const escaped = message
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+  const isDark = theme === "dark";
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <style>
       body { margin: 0; padding: 8px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; background: transparent; }
-      .err { padding: 10px 12px; border-radius: 8px; background: #fdf0ee; border: 1px solid #f0c7c2; color: #963226; white-space: pre-wrap; }
+      .err {
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: ${isDark ? "rgba(180, 62, 50, 0.16)" : "#fdf0ee"};
+        border: 1px solid ${isDark ? "rgba(240, 140, 130, 0.35)" : "#f0c7c2"};
+        color: ${isDark ? "#f2b8b2" : "#963226"};
+        white-space: pre-wrap;
+      }
     </style>
   </head>
   <body>
@@ -1169,7 +1302,11 @@ const server = Bun.serve({
           },
         );
       } catch (err) {
-        return new Response(renderErrorHtml(formatBundleError(err), "island", id), {
+        const message = formatBundleError(err);
+        const html = isServerComponentBundleError(message)
+          ? renderServerComponentHtml(extractIslandLabel(jsx), theme, "island", id)
+          : renderErrorHtml(message, "island", id, theme);
+        return new Response(html, {
           status: 200,
           headers: { "Content-Type": "text/html; charset=utf-8" },
         });

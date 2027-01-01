@@ -997,9 +997,14 @@ button {
   cursor: pointer;
 }
 
-.cm-jsx-closing {
+.cm-jsx-closing,
+.cm-jsx-muted {
   color: var(--muted);
   background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 400;
+  padding: 1px 8px;
 }
 
 .cm-mdx-meta-pill {
@@ -2255,6 +2260,44 @@ button {
 .cm-mdx-island-btn:hover {
   color: var(--ink);
   border-color: var(--muted);
+}
+
+.cm-mdx-island-empty {
+  padding: 4px 12px;
+}
+
+.cm-mdx-island-empty .cm-mdx-island-controls {
+  display: none;
+}
+
+.cm-mdx-island-empty-pill {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 8px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.cm-mdx-island-empty-pill:hover {
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.cm-mdx-island-empty .cm-mdx-island-empty-pill {
+  display: inline-flex;
+}
+
+.cm-mdx-island-empty .cm-mdx-island-frame {
+  height: 0 !important;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .cm-mdx-island-frame {
