@@ -1438,7 +1438,8 @@ function buildLivePreviewDecorations(state: EditorState, opening = false): Previ
         marksAndLines.push(
           Decoration.mark({ class: "cm-md-code" }).range(nFrom, nTo),
         );
-        if (!revealSyntax(nFrom, nTo)) {
+        // A proposed deletion may consist solely of the backticks.
+        if (!revealSyntax(nFrom, nTo) && !activeOverlayTouches(state, nFrom, nTo)) {
           const raw = text.slice(nFrom, nTo);
           const ticks = raw.match(/^`+/)?.[0].length ?? 0;
           if (ticks > 0 && nTo - nFrom > ticks * 2) {

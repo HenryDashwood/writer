@@ -19,6 +19,8 @@ pub struct SavedThreadItem {
     pub selection_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<crate::diff::RejectedEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,12 +160,33 @@ mod tests {
                 skill_slug: Some("tighten".into()),
                 selection_preview: None,
                 edit_count: None,
+                rejected: vec![],
                 comment_count: None,
                 meta: None,
                 pinned: false,
                 hidden: false,
             }],
         }
+    }
+
+    #[test]
+    fn rejected_edits_round_trip_and_older_messages_still_load() {
+        let mut item: SavedThreadItem = serde_json::from_str(
+            r#"{"id":"a1","role":"assistant","content":"Review the change."}"#,
+        )
+        .unwrap();
+        assert!(item.rejected.is_empty());
+        item.rejected.push(crate::diff::RejectedEdit {
+            id: "e1".into(),
+            reason: crate::diff::RejectionReason::AnchorNotFound,
+            original: "Compare `abc`.".into(),
+            replacement: "Compare `xyz`.".into(),
+        });
+        let saved = serde_json::to_string(&item).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SavedThreadItem>(&saved).unwrap(),
+            item
+        );
     }
 
     #[test]

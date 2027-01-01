@@ -1,3 +1,4 @@
+import { RejectedEdits } from "./RejectedEdits";
 import { planChatEdit } from "../chatEdit";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -18,7 +19,6 @@ import {
   Plus,
   Search,
   Settings2,
-  ShieldAlert,
   Terminal,
   Trash2,
   Wand2,
@@ -37,7 +37,6 @@ import type {
   LlmActivityEvent,
   ProviderKind,
   ProviderStatus,
-  RejectedEdit,
   Skill,
 } from "../types";
 
@@ -62,7 +61,6 @@ interface ReviewDrawerProps {
   focusedId: string | null;
   comments: ActiveComment[];
   focusedCommentId: string | null;
-  rejected: RejectedEdit[];
   writerGuidePath: string | null;
   activeSelection: SelectionSnapshot | null;
   onSendMessage: (text: string, useSelection: boolean, skill?: Skill | null) => void;
@@ -164,25 +162,6 @@ const KIND_LABELS: Record<EditKind, string> = {
   custom: "Targeted",
 };
 
-function formatRejection(edit: RejectedEdit): string {
-  switch (edit.reason.code) {
-    case "touches_protected_span":
-      return `Skipped a change to protected ${edit.reason.span_kind.replace("_", " ")}`;
-    case "anchor_not_found":
-      return "Couldn’t find the original text";
-    case "ambiguous_anchor":
-      return "This passage appears more than once";
-    case "overlaps_existing_hunk":
-      return "Overlapped an earlier edit";
-    case "outside_allowed_range":
-      return "Outside selected range";
-    case "no_op":
-      return "Suggestion made no change";
-    case "empty_anchor":
-      return "No original text supplied";
-  }
-}
-
 function formatRelativeTime(ms: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 60) return "Just now";
@@ -219,7 +198,6 @@ export function ReviewDrawer({
   focusedId,
   comments,
   focusedCommentId,
-  rejected,
   writerGuidePath,
   activeSelection,
   onSendMessage,
@@ -543,7 +521,7 @@ export function ReviewDrawer({
           followLatest.current = scrollHeight - scrollTop - clientHeight < 32;
         }}
       >
-        {messages.length === 0 && comments.length === 0 && hunks.length === 0 && !running && !rejected.length ? (
+        {messages.length === 0 && comments.length === 0 && hunks.length === 0 && !running ? (
           <div className="skill-list">
             {skills.map((skill) => (
               <button
@@ -769,6 +747,7 @@ export function ReviewDrawer({
                         </div>
                       )}
                       <ChatMarkdown text={msg.content} />
+                      {msg.rejected && <RejectedEdits edits={msg.rejected} />}
                       {(msg.editCount || msg.commentCount || msg.meta) && (
                         <div className="chat-msg-footer">
                           {msg.editCount ? (
@@ -870,20 +849,6 @@ export function ReviewDrawer({
                     </div>
                   );
                 })}
-              </div>
-            )}
-
-            {rejected.length > 0 && (
-              <div className="rejected-box">
-                <div className="rejected-title">
-                  <ShieldAlert size={13} /> Suggestions skipped (
-                  {rejected.length})
-                </div>
-                <ul>
-                  {rejected.map((r) => (
-                    <li key={r.id}>{formatRejection(r)}</li>
-                  ))}
-                </ul>
               </div>
             )}
 

@@ -63,6 +63,8 @@ pub struct ResolvedHunk {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum RejectionReason {
+    DocumentChanged,
+    DocumentClosed,
     NoOp,
     EmptyAnchor,
     AnchorNotFound,
@@ -76,6 +78,19 @@ pub enum RejectionReason {
 pub struct RejectedEdit {
     pub id: String,
     pub reason: RejectionReason,
+    pub original: String,
+    pub replacement: String,
+}
+
+impl ProposedEdit {
+    fn reject(self, reason: RejectionReason) -> RejectedEdit {
+        RejectedEdit {
+            id: self.id,
+            reason,
+            original: self.find,
+            replacement: self.replace,
+        }
+    }
 }
 
 /// Constraints applied while validating proposed edits against a document.
@@ -175,23 +190,20 @@ pub fn resolve_edits(
     edits: Vec<ProposedEdit>,
     options: &ResolveOptions,
 ) -> DiffResolution {
-    let protected = scan_protected_spans(doc);
+    // Inline code belongs to editable prose. Keep scanning it so literal JSX
+    // and math inside backticks are not mistaken for protected syntax.
+    let mut protected = scan_protected_spans(doc);
+    protected.retain(|span| span.kind != SpanKind::InlineCode);
     let mut hunks: Vec<ResolvedHunk> = Vec::new();
     let mut rejected: Vec<RejectedEdit> = Vec::new();
 
     for edit in edits {
         if edit.find.is_empty() {
-            rejected.push(RejectedEdit {
-                id: edit.id,
-                reason: RejectionReason::EmptyAnchor,
-            });
+            rejected.push(edit.reject(RejectionReason::EmptyAnchor));
             continue;
         }
         if edit.find == edit.replace {
-            rejected.push(RejectedEdit {
-                id: edit.id,
-                reason: RejectionReason::NoOp,
-            });
+            rejected.push(edit.reject(RejectionReason::NoOp));
             continue;
         }
 
@@ -204,22 +216,16 @@ pub fn resolve_edits(
         ) {
             Ok(range) => range,
             Err(reason) => {
-                rejected.push(RejectedEdit {
-                    id: edit.id,
-                    reason,
-                });
+                rejected.push(edit.reject(reason));
                 continue;
             }
         };
 
         if !options.allow_protected_spans {
             if let Some(span) = overlaps_protected(&protected, byte_start, byte_end) {
-                rejected.push(RejectedEdit {
-                    id: edit.id,
-                    reason: RejectionReason::TouchesProtectedSpan {
-                        span_kind: span.kind,
-                    },
-                });
+                rejected.push(edit.reject(RejectionReason::TouchesProtectedSpan {
+                    span_kind: span.kind,
+                }));
                 continue;
             }
         }
@@ -229,10 +235,7 @@ pub fn resolve_edits(
             .iter()
             .any(|existing| byte_start < existing.byte_end && byte_end > existing.byte_start);
         if overlaps {
-            rejected.push(RejectedEdit {
-                id: edit.id,
-                reason: RejectionReason::OverlapsExistingHunk,
-            });
+            rejected.push(edit.reject(RejectionReason::OverlapsExistingHunk));
             continue;
         }
 
@@ -599,5 +602,80 @@ This didn't happen with the with the steady sine waves.
         );
         assert!(res.hunks.is_empty());
         assert_eq!(res.rejected[0].reason, RejectionReason::OutsideAllowedRange);
+    }
+
+    fn proposal(find: &str, replace: &str) -> ProposedEdit {
+        ProposedEdit {
+            id: "edit".into(),
+            kind: EditKind::Clarity,
+            find: find.into(),
+            replace: replace.into(),
+            context_before: None,
+            context_after: None,
+            rationale: String::new(),
+        }
+    }
+
+    #[test]
+    fn inline_code_edits_anchor_and_apply_as_raw_markdown() {
+        for (find, replace) in [
+            ("Compare `abc` → `abd`.", "Change `abc` to `abd`."),
+            (
+                "  - Copycat asks about `ijk`.\n  - What about `xyz`?",
+                "  - Try `ijk` and `xyz`.",
+            ),
+            ("A plain sentence.", "Use `abc`."),
+        ] {
+            let mut doc = format!("📝 Draft\n{find}\nEnd");
+            let result = resolve_edits(
+                &doc,
+                vec![proposal(find, replace)],
+                &ResolveOptions::default(),
+            );
+            assert!(result.rejected.is_empty());
+            let h = &result.hunks[0];
+            assert_eq!(h.utf16_start, "📝 Draft\n".encode_utf16().count());
+            assert_eq!(h.utf16_end - h.utf16_start, find.encode_utf16().count());
+            doc.replace_range(h.byte_start..h.byte_end, &h.replacement);
+            assert_eq!(doc, format!("📝 Draft\n{replace}\nEnd"));
+        }
+    }
+
+    #[test]
+    fn inline_code_does_not_mask_later_protections() {
+        for (doc, kind) in [
+            ("---\ntitle: Draft\n---\n", SpanKind::Frontmatter),
+            ("Try `a`\n```js\nvalue\n```", SpanKind::CodeFence),
+            ("Try `a`\n~~~\nvalue\n~~~", SpanKind::CodeFence),
+            ("Try `a`\nimport X from './x';", SpanKind::Import),
+            ("Try `a`\nexport const x = 1;", SpanKind::Export),
+            ("Try `a` <Chart />", SpanKind::JsxTag),
+            ("Try `a` $x+y$", SpanKind::InlineMath),
+            ("Try `a`\n$$x+y$$", SpanKind::DisplayMath),
+        ] {
+            let edit = proposal(doc, "changed");
+            let result = resolve_edits(doc, vec![edit.clone()], &ResolveOptions::default());
+            assert!(result.hunks.is_empty(), "{doc}");
+            assert_eq!(
+                result.rejected,
+                vec![edit
+                    .clone()
+                    .reject(RejectionReason::TouchesProtectedSpan { span_kind: kind })]
+            );
+            let selected = ResolveOptions {
+                allowed_byte_range: Some((0, doc.len())),
+                allow_protected_spans: true,
+            };
+            assert_eq!(resolve_edits(doc, vec![edit], &selected).hunks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn unanchored_edit_retains_both_texts() {
+        let edit = proposal("Missing `abc`", "Try `xyz`");
+        let result = resolve_edits("Other text", vec![edit], &ResolveOptions::default());
+        assert_eq!(result.rejected[0].reason, RejectionReason::AnchorNotFound);
+        assert_eq!(result.rejected[0].original, "Missing `abc`");
+        assert_eq!(result.rejected[0].replacement, "Try `xyz`");
     }
 }

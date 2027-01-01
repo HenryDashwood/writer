@@ -101,6 +101,8 @@ export interface ResolvedHunk {
 }
 
 export type RejectionReason =
+  | { code: "document_changed" }
+  | { code: "document_closed" }
   | { code: "no_op" }
   | { code: "empty_anchor" }
   | { code: "anchor_not_found" }
@@ -112,6 +114,8 @@ export type RejectionReason =
 export interface RejectedEdit {
   id: string;
   reason: RejectionReason;
+  original: string;
+  replacement: string;
 }
 
 export interface ResolveOptions {
@@ -251,6 +255,7 @@ export interface ChatThreadItem {
   skillSlug?: string | null;
   selectionPreview?: string | null;
   editCount?: number;
+  rejected?: RejectedEdit[];
   commentCount?: number;
   meta?: string | null;
   pinned?: boolean;
@@ -274,6 +279,7 @@ export interface SavedThreadItemWire {
   skill_slug?: string | null;
   selection_preview?: string | null;
   edit_count?: number | null;
+  rejected?: RejectedEdit[];
   comment_count?: number | null;
   meta?: string | null;
   pinned?: boolean;

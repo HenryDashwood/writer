@@ -1360,13 +1360,23 @@ button {
   margin-bottom: 6px;
 }
 
-.rejected-box ul {
-  margin: 0;
-  padding-left: 16px;
+.rejected-box summary {
+  cursor: pointer;
+  padding: 4px 0;
 }
 
-.rejected-box li {
-  margin-bottom: 3px;
+.rejected-box pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  color: var(--ink);
+  max-height: 14em;
+  overflow: auto;
+  margin: 4px 0 8px;
+}
+
+.rejected-box button {
+  margin-right: 6px;
 }
 
 /* Step 5: Mode selector, settings, comments, and Cmd+K bar */

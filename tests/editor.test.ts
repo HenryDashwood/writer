@@ -350,3 +350,23 @@ test("inline code preserves list markers while fenced examples stay literal", ()
   expect(listLines).toEqual([1, 2, 4, 6]);
   expect(code).toEqual(["`abc`", "`abd`", "`ijk`", "`xyz`"]);
 });
+
+test("review reveals backtick deletions and restores preview when dismissed", () => {
+  const doc = "Try `abc`.";
+  const initial = EditorState.create({ doc, extensions });
+  const review = initial.update({ effects: setHunksEffect.of([{
+    id: "e1", kind: "clarity", original: "`abc`", replacement: "abc",
+    byte_start: 4, byte_end: 9, utf16_start: 4, utf16_end: 9, rationale: "",
+    tokens: [{ op: "delete", text: "`" }, { op: "equal", text: "abc" }, { op: "delete", text: "`" }],
+  }]) }).state;
+  function hiddenTicks(state: EditorState) {
+    let count = 0;
+    state.field(livePreviewPlugin).decorations.between(4, 9, (from, to) => {
+      if (state.sliceDoc(from, to) === "`") count++;
+    });
+    return count;
+  }
+  expect(hiddenTicks(initial)).toBe(2);
+  expect(hiddenTicks(review)).toBe(0);
+  expect(hiddenTicks(review.update({ effects: removeHunkEffect.of("e1") }).state)).toBe(2);
+});

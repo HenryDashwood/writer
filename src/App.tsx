@@ -105,7 +105,6 @@ import type {
   PromptConfig,
   ProviderKind,
   ProviderStatus,
-  RejectedEdit,
   SaveSkillInput,
   Skill,
   SkillsCatalog,
@@ -259,6 +258,7 @@ function wireToThreads(wire: DocumentThreadsFileWire): ChatThread[] {
       skillSlug: m.skill_slug ?? null,
       selectionPreview: m.selection_preview ?? null,
       editCount: m.edit_count ?? undefined,
+      rejected: m.rejected,
       commentCount: m.comment_count ?? undefined,
       meta: m.meta ?? null,
       pinned: Boolean(m.pinned),
@@ -288,6 +288,7 @@ function threadsToWire(
         skill_slug: m.skillSlug ?? null,
         selection_preview: m.selectionPreview ?? null,
         edit_count: m.editCount ?? null,
+        rejected: m.rejected,
         comment_count: m.commentCount ?? null,
         meta: m.meta ?? null,
         pinned: Boolean(m.pinned),
@@ -532,7 +533,6 @@ export default function App() {
     comments: [],
     focusedCommentId: null,
   });
-  const [rejectedEdits, setRejectedEdits] = useState<RejectedEdit[]>([]);
 
   const activeFileRef = useRef<string | null>(null);
   activeFileRef.current = activeFilePath;
@@ -1026,7 +1026,6 @@ export default function App() {
         setDirty(false);
         setExternalChange(null);
         lastExternalDiskContentRef.current = null;
-        setRejectedEdits([]);
         setPassError(null);
         setActiveSelection(null);
         setSettingsOpen(false);
@@ -1049,7 +1048,6 @@ export default function App() {
     setDirty(false);
     setExternalChange(null);
     lastExternalDiskContentRef.current = null;
-    setRejectedEdits([]);
     setActiveSelection(null);
     editorRef.current?.setDocument("", null, { preserveIfCached: false });
   }, []);
@@ -1067,7 +1065,6 @@ export default function App() {
     const opened = await loadWorkspace(path, showAllFilesRef.current, { skipHydrationMark: true });
     if (!opened || cancelled()) return false;
     setPassError(null);
-    setRejectedEdits([]);
     setActiveSelection(null);
     setExternalChange(null);
     lastExternalDiskContentRef.current = null;
@@ -1374,7 +1371,6 @@ export default function App() {
         setDirty(existing.dirty);
         setExternalChange(null);
         lastExternalDiskContentRef.current = null;
-        setRejectedEdits([]);
         setPassError(null);
         setActiveSelection(null);
         setStatusMessage(null);
@@ -1416,7 +1412,6 @@ export default function App() {
         setDirty(false);
         setExternalChange(null);
         lastExternalDiskContentRef.current = null;
-        setRejectedEdits([]);
         setPassError(null);
         setActiveSelection(null);
         setStatusMessage(null);
@@ -1917,7 +1912,6 @@ export default function App() {
       ];
       if (opts.edit) {
         editorRef.current?.setPassResults([], []);
-        setRejectedEdits([]);
       }
       setDocThreads(threadsAfterUser);
       setActiveThreadId(threadId);
@@ -1986,7 +1980,6 @@ export default function App() {
           if (activeFileRef.current === targetFile) {
             editorRef.current?.setPassResults([], pg.comments);
           }
-          setRejectedEdits([]);
 
           const secs = (pg.duration_ms / 1000).toFixed(1);
           appendAssistantItem({
@@ -2025,14 +2018,21 @@ export default function App() {
           api_key: null,
         });
 
-        // Only apply inline diff/comment overlays if the user is still viewing the same file.
-        if (
-          activeFileRef.current === targetFile &&
-          (res.hunks.length > 0 || res.comments.length > 0)
-        ) {
-          editorRef.current?.setPassResults(res.hunks, res.comments);
+        // Offsets and protection checks belong to the exact draft sent to the model.
+        const editor = activeFileRef.current === targetFile ? editorRef.current : null;
+        const current = editor?.getContent() === content;
+        const hunks = current ? res.hunks : [];
+        const comments = current ? res.comments : [];
+        const rejected = [...res.rejected];
+        if (!current) {
+          for (const { id, original, replacement } of res.hunks) {
+            rejected.push({
+              id, original, replacement,
+              reason: { code: editor ? "document_changed" : "document_closed" },
+            });
+          }
         }
-        setRejectedEdits(res.rejected);
+        if (hunks.length || comments.length) editor?.setPassResults(hunks, comments);
 
         const secs = (res.duration_ms / 1000).toFixed(1);
         const completedSteps = liveActivityRef.current.map((s) => ({
@@ -2044,11 +2044,14 @@ export default function App() {
           role: "assistant",
           content:
             res.reply ||
-            (res.hunks.length === 0 && res.comments.length === 0
-              ? "Looks clean — no edits needed."
-              : "Proposed targeted edits inline."),
-          editCount: res.hunks.length,
-          commentCount: res.comments.length,
+            (hunks.length || comments.length
+              ? "Review the suggestions in the editor."
+              : rejected.length
+                ? "Review the proposed changes below."
+                : "Looks clean — no edits needed."),
+          editCount: hunks.length,
+          rejected: rejected.length ? rejected : undefined,
+          commentCount: comments.length,
           meta: `${res.model_used} · ${secs}s`,
           activity: completedSteps.length > 0 ? completedSteps : undefined,
         });
@@ -2078,7 +2081,6 @@ export default function App() {
   const handleNewThread = useCallback(() => {
     setActiveThreadId(null);
     setPassError(null);
-    setRejectedEdits([]);
     editorRef.current?.setPassResults([], []);
     persistWorkspaceThreads(threadScopeRef.current, null, docThreadsRef.current);
   }, [persistWorkspaceThreads]);
@@ -2087,7 +2089,6 @@ export default function App() {
     (threadId: string) => {
       setActiveThreadId(threadId);
       setPassError(null);
-      setRejectedEdits([]);
       editorRef.current?.setPassResults([], []);
       persistWorkspaceThreads(
         threadScopeRef.current,
@@ -2919,7 +2920,6 @@ export default function App() {
             focusedId={diffState.focusedId}
             comments={diffState.comments}
             focusedCommentId={diffState.focusedCommentId}
-            rejected={rejectedEdits}
             writerGuidePath={writerGuidePath}
             activeSelection={activeSelection}
             onSendMessage={handleSendChatMessage}
