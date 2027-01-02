@@ -4345,3 +4345,52 @@ button {
   margin: 0 5px;
   outline-color: var(--accent);
 }
+
+.chat-quote-action {
+  position: fixed;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 3px 12px rgb(0 0 0 / 14%);
+  font: 500 12px var(--font-sans);
+  cursor: pointer;
+}
+
+.chat-quote-action:hover {
+  background: var(--surface);
+}
+
+.composer-quotes {
+  max-height: min(22vh, 168px);
+  overflow: auto;
+}
+
+.chat-reply-quote {
+  margin: 0 0 7px;
+  border-left: 2px solid var(--accent);
+  padding: 3px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 9em;
+  overflow: auto;
+}
+
+.chat-reply-quote > span {
+  font-weight: 600;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.chat-reply-quote .composer-selection-clear {
+  float: right;
+  padding: 3px;
+}

@@ -1,3 +1,4 @@
+import { QuoteSelection } from "./QuoteSelection";
 import { RejectedEdits } from "./RejectedEdits";
 import { planChatEdit } from "../chatEdit";
 import { useEffect, useRef, useState } from "react";
@@ -17,6 +18,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  Reply,
   Search,
   Settings2,
   Terminal,
@@ -30,6 +32,7 @@ import { activeTutor } from "../tutor";
 import { ChatMarkdown } from "./ChatMarkdown";
 import type {
   ChatMode,
+  ChatQuote,
   ChatThread,
   ChatThreadItem,
   EditKind,
@@ -63,7 +66,7 @@ interface ReviewDrawerProps {
   focusedCommentId: string | null;
   writerGuidePath: string | null;
   activeSelection: SelectionSnapshot | null;
-  onSendMessage: (text: string, useSelection: boolean, skill?: Skill | null) => void;
+  onSendMessage: (text: string, useSelection: boolean, skill?: Skill | null, quotes?: ChatQuote[]) => void;
   onOpenSettings: () => void;
   onNewThread: () => void;
   onSelectThread: (threadId: string) => void;
@@ -223,6 +226,10 @@ export function ReviewDrawer({
   );
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState("");
+  const [pendingQuotes, setPendingQuotes] = useState<ChatQuote[]>([]);
+  const quotes = pendingQuotes.filter((q) =>
+    messages.some((m) => m.id === q.messageId && !m.hidden),
+  );
   const [draft, setDraft] = useState("");
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -320,6 +327,7 @@ export function ReviewDrawer({
   useEffect(() => {
     followLatest.current = true;
     setShowChangesTray(false);
+    setPendingQuotes([]);
     setEditingMsgId(null);
   }, [activeThreadId]);
 
@@ -353,7 +361,17 @@ export function ReviewDrawer({
     setEditingMsgId(null);
   };
 
+  const addQuote = (quote: ChatQuote) => {
+    if (!quotes.some((q) => q.messageId === quote.messageId && q.text === quote.text)) {
+      setPendingQuotes([...quotes, quote]);
+    }
+    window.getSelection()?.removeAllRanges();
+    textareaRef.current?.focus();
+  };
+
   const resetComposer = () => {
+    followLatest.current = true;
+    setPendingQuotes([]);
     setDraft("");
     setSlashDismissed(false);
     if (textareaRef.current) {
@@ -365,7 +383,7 @@ export function ReviewDrawer({
     if (running) return;
     resetComposer();
     const prompt = extraInstruction?.trim() || skill.default_prompt;
-    onSendMessage(prompt, Boolean(activeSelection && scopeToSelection), skill);
+    onSendMessage(prompt, Boolean(activeSelection && scopeToSelection), skill, quotes);
   };
 
   const completeSkill = (skill: Skill) => {
@@ -392,7 +410,7 @@ export function ReviewDrawer({
     }
 
     resetComposer();
-    onSendMessage(trimmed, Boolean(activeSelection && scopeToSelection), tutor);
+    onSendMessage(trimmed, Boolean(activeSelection && scopeToSelection), tutor, quotes);
   };
 
   const selectionWordCount = activeSelection
@@ -512,6 +530,8 @@ export function ReviewDrawer({
         </div>
       )}
 
+      {!running && <QuoteSelection key={activeThreadId} scrollRef={chatScrollRef} onQuote={addQuote} />}
+
       {/* Main scrollable conversation thread + critique notes */}
       <div
         className="chat-scroll"
@@ -543,6 +563,7 @@ export function ReviewDrawer({
               return (
                 <div
                   key={msg.id}
+                  data-reply-id={msg.role === "assistant" && !msg.hidden ? msg.id : undefined}
                   className={`chat-msg chat-msg-${msg.role} ${msg.hidden ? "is-hidden" : ""} ${msg.pinned ? "is-pinned" : ""}`}
                 >
                   <div className="chat-msg-toolbar">
@@ -557,6 +578,18 @@ export function ReviewDrawer({
                       </span>
                     )}
                     <div className="chat-msg-actions">
+                      {msg.role === "assistant" && !msg.hidden && !isEditing && (
+                        <button
+                          type="button"
+                          className="msg-action-btn"
+                          title="Reply to this message"
+                          aria-label="Reply to this message"
+                          disabled={running}
+                          onClick={() => addQuote({ messageId: msg.id, text: msg.content })}
+                        >
+                          <Reply size={13} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={`msg-action-btn ${msg.pinned ? "is-on" : ""}`}
@@ -651,6 +684,9 @@ export function ReviewDrawer({
                           Selection: “{msg.selectionPreview}”
                         </div>
                       )}
+                      {msg.quotes?.map((quote, i) => (
+                        <blockquote className="chat-reply-quote" key={i}>{quote.text}</blockquote>
+                      ))}
                       <div className="chat-user-text">{msg.content}</div>
                     </div>
                   ) : (
@@ -1233,6 +1269,28 @@ export function ReviewDrawer({
           </div>
         )}
 
+        {quotes.length > 0 && (
+          <div className="composer-quotes">
+            {quotes.map((quote, i) => (
+              <div className="chat-reply-quote" key={i}>
+                <button
+                  type="button"
+                  className="composer-selection-clear"
+                  aria-label="Remove quote"
+                  title="Remove quote"
+                  onClick={() => {
+                    setPendingQuotes(quotes.filter((q) => q !== quote));
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  <X size={13} />
+                </button>
+                <span>Replying to Assistant</span>
+                <div>{quote.text}</div>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="composer-box">
           <textarea
             ref={textareaRef}

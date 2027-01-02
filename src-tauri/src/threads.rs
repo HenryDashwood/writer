@@ -7,6 +7,13 @@ use tauri::{AppHandle, Manager};
 use crate::workspace::write_file_atomic;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatQuote {
+    pub message_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedThreadItem {
     pub id: String,
     pub role: String,
@@ -21,6 +28,8 @@ pub struct SavedThreadItem {
     pub edit_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<crate::diff::RejectedEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quotes: Vec<ChatQuote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,12 +170,28 @@ mod tests {
                 selection_preview: None,
                 edit_count: None,
                 rejected: vec![],
+                quotes: vec![],
                 comment_count: None,
                 meta: None,
                 pinned: false,
                 hidden: false,
             }],
         }
+    }
+
+    #[test]
+    fn replies_keep_exact_quotes_in_saved_threads() {
+        let mut thread = sample_thread("t", "Reply", 1);
+        thread.messages[0].quotes.push(ChatQuote {
+            message_id: "a1".into(),
+            text: "First line.\nSecond `line`.".into(),
+        });
+        let saved = serde_json::to_value(&thread).unwrap();
+        assert_eq!(saved["messages"][0]["quotes"][0]["messageId"], "a1");
+        assert_eq!(
+            serde_json::from_value::<SavedThread>(saved).unwrap(),
+            thread
+        );
     }
 
     #[test]

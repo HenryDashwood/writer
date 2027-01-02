@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { planChatEdit } from "../src/chatEdit";
+import { chatPrompt, planChatEdit } from "../src/chatEdit";
 import type { ChatThreadItem, Skill } from "../src/types";
 
 const first: ChatThreadItem = { id: "1", role: "user", content: "First" };
@@ -38,4 +38,26 @@ test("resends retain the original skill and never silently drop it", () => {
   expect(planChatEdit(thread, first.id, [skill])).toMatchObject({ action: "resend", skill });
   expect(planChatEdit(thread, first.id, [])?.action).toBe("unavailable");
   expect(planChatEdit(thread, first.id, [{ ...skill, runner: "pangram" }])?.action).toBe("save");
+});
+
+test("quotes keep multiline excerpts distinct from the editable question on resend", () => {
+  const question = { ...last, content: "How do these fit?", quotes: [
+    { messageId: reply.id, text: "First\n\nSecond" },
+    { messageId: "4", text: "Use `xyz`." },
+  ] };
+  const edit = planChatEdit([first, reply, messages[3], question], question.id, []);
+  if (edit?.action !== "resend") throw Error("Expected a resend");
+  expect(edit.message.content).toBe(question.content);
+  expect(chatPrompt(edit.message, new Set(["2", "4"]))).toBe(
+    "Replying to the assistant:\n\n> First\n> \n> Second\n\n> Use `xyz`.\n\nHow do these fit?",
+  );
+});
+
+test("hidden or missing sources stay out of quoted follow-ups", () => {
+  const question = { ...last, quotes: [
+    { messageId: "2", text: "Private" }, { messageId: "4", text: "Visible" },
+  ] };
+  expect(chatPrompt(question, new Set(["4"]))).toBe("Replying to the assistant:\n\n> Visible\n\nLast");
+  expect(chatPrompt(question, new Set())).toBe(last.content);
+  expect(chatPrompt(first, new Set())).toBe(first.content);
 });

@@ -1,5 +1,5 @@
 import { editorText, reconcileText } from "./diskChanges";
-import { planChatEdit } from "./chatEdit";
+import { chatPrompt, planChatEdit } from "./chatEdit";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
 import { projectTabs, recentProjectLimit } from "./projects";
 import type { Text } from "@codemirror/state";
@@ -93,6 +93,7 @@ import type {
   ApiKeyStatus,
   ChatMessage,
   ChatMode,
+  ChatQuote,
   ChatThread,
   ChatThreadItem,
   DocumentThreadsFileWire,
@@ -259,6 +260,7 @@ function wireToThreads(wire: DocumentThreadsFileWire): ChatThread[] {
       selectionPreview: m.selection_preview ?? null,
       editCount: m.edit_count ?? undefined,
       rejected: m.rejected,
+      quotes: m.quotes,
       commentCount: m.comment_count ?? undefined,
       meta: m.meta ?? null,
       pinned: Boolean(m.pinned),
@@ -289,6 +291,7 @@ function threadsToWire(
         selection_preview: m.selectionPreview ?? null,
         edit_count: m.editCount ?? null,
         rejected: m.rejected,
+        quotes: m.quotes,
         comment_count: m.commentCount ?? null,
         meta: m.meta ?? null,
         pinned: Boolean(m.pinned),
@@ -1843,6 +1846,7 @@ export default function App() {
   const sendChatTurn = useCallback(
     async (opts: {
       userText: string;
+      quotes?: ChatQuote[];
       edit?: Extract<ReturnType<typeof planChatEdit>, { action: "resend" }>;
       passMode?: EditMode | null;
       skill?: Skill | null;
@@ -1883,6 +1887,7 @@ export default function App() {
         pinned: opts.edit?.message.pinned,
         role: "user",
         content: opts.userText,
+        quotes: opts.edit?.message.quotes ?? opts.quotes,
         mode: opts.passMode ?? null,
         skillSlug: opts.skill?.slug ?? null,
         selectionPreview,
@@ -1937,15 +1942,18 @@ export default function App() {
       setShowRight(true);
 
       // Respect dialogue engineering curation: exclude hidden messages and lift pinned notes.
+      const visibleReplies = new Set(nextItems
+        .filter((m) => m.role === "assistant" && !m.hidden)
+        .map((m) => m.id));
       const historyPayload: ChatMessage[] = nextItems
         .filter((m) => !m.hidden)
         .map((m) => ({
           role: m.role,
-          content: m.content,
+          content: chatPrompt(m, visibleReplies),
         }));
       const pinnedContext: string[] = prevItems
         .filter((m) => m.pinned && !m.hidden)
-        .map((m) => `[${m.role === "user" ? "AUTHOR" : "EDITOR"}] ${m.content}`);
+        .map((m) => `[${m.role === "user" ? "AUTHOR" : "EDITOR"}] ${chatPrompt(m, visibleReplies)}`);
 
       const appendAssistantItem = (assistantItem: ChatThreadItem) => {
         const doneAt = Date.now();
@@ -2067,9 +2075,10 @@ export default function App() {
   );
 
   const handleSendChatMessage = useCallback(
-    (text: string, useSelection: boolean, skill?: Skill | null) => {
+    (text: string, useSelection: boolean, skill?: Skill | null, quotes?: ChatQuote[]) => {
       void sendChatTurn({
         userText: text,
+        quotes,
         passMode: null,
         skill: skill ?? null,
         selection: useSelection ? activeSelection : null,

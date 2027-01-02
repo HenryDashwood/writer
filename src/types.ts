@@ -247,6 +247,11 @@ export interface ChatTurnResponse {
   duration_ms: number;
 }
 
+export interface ChatQuote {
+  messageId: string;
+  text: string;
+}
+
 export interface ChatThreadItem {
   id: string;
   role: ChatRole;
@@ -256,6 +261,7 @@ export interface ChatThreadItem {
   selectionPreview?: string | null;
   editCount?: number;
   rejected?: RejectedEdit[];
+  quotes?: ChatQuote[];
   commentCount?: number;
   meta?: string | null;
   pinned?: boolean;
@@ -280,6 +286,7 @@ export interface SavedThreadItemWire {
   selection_preview?: string | null;
   edit_count?: number | null;
   rejected?: RejectedEdit[];
+  quotes?: ChatQuote[];
   comment_count?: number | null;
   meta?: string | null;
   pinned?: boolean;
